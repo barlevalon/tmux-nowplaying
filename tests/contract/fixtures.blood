@@ -1,0 +1,35 @@
+namespace contract
+
+@derive(std.Json)
+pub struct Player {
+    name: str = "player.instance",
+    status: str = "Playing",
+    artist: str = "Artist",
+    title: str = "Title",
+    snapshot: Option<str> = .None,
+    fail_status: bool = false,
+    fail_metadata: bool = false,
+}
+
+@derive(std.Json)
+pub struct OptionValue {
+    name: str,
+    value: str,
+}
+
+@derive(std.Json)
+pub struct Config {
+    platform: str = "Linux",
+    players: Vec<Player> = [],
+    global_options: Vec<OptionValue> = [],
+    local_options: Vec<OptionValue> = [],
+    fail_list: bool = false,
+    playerctl_available: bool = true,
+    fail_tmux: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Call {
+    command: str,
+    args: Vec<str>,
+}

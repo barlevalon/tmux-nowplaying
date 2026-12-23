@@ -1,0 +1,4 @@
+Package {
+    name: "contract"
+    entry: "contract.mock.main"
+}

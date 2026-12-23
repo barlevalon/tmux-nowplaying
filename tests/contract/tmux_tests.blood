@@ -1,0 +1,108 @@
+namespace contract
+
+priv fn tmux_run(program: str, socket: str, env: Vec<str>, args: Vec<str>) -> str
+needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = ["-S", socket.clone()]
+    for arg in args { command.args.push(arg.clone()) }
+    command.env = .Some(env.clone())
+    command.timeout_ns = 5000000000
+    let result = std.sys.Process.run_status(command)?
+    assert result.status == .Code { code: 0 }
+    assert result.stderr == ""
+    assert !result.timed_out
+    result.stdout
+}
+
+priv fn stop_server(program: str, socket: str)
+needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = ["-S", socket.clone(), "kill-server"]
+    command.timeout_ns = 5000000000
+    let _ = std.sys.Process.run_status(command)?
+}
+
+priv fn wait_transcript(path: str, expected: str) -> str
+needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + 8000000000
+    let transcript = ""
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Fs.exists(path)? {
+            transcript = std.sys.Fs.read_text(path)?
+            if transcript.contains(expected) { return transcript }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert transcript.contains(expected)
+    transcript
+}
+
+test "TPM installs idempotently and renders the native status command in an attached tmux client" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("nowplaying-tmux-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_ROOT") ?? "../..")?
+        let mock = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_CONTRACT_MOCK") ?? "./mock")?
+        let .Some(real_tmux) = std.sys.which("tmux", .BinaryOnly) else { assert false; return }
+        let .Some(script) = std.sys.which("script", .BinaryOnly) else { assert false; return }
+        let bin = temp.join("bin")?
+        let calls = temp.join("calls")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(calls)?
+        let spaced_root = temp.join("plugin with spaces;literal")?
+        std.sys.Fs.symlink(root, spaced_root)?
+        for name in ["playerctl", "uname", "sleep"] {
+            executable("$bin/$name", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" $name \"$$@\"\n")?
+        }
+        executable("$bin/tmux", "#!/bin/sh\nexec \"$$NOWPLAYING_REAL_TMUX\" -S \"$$NOWPLAYING_TMUX_SOCKET\" \"$$@\"\n")?
+        let config = Config { players: [Player { title: "NOWPLAYING_NATIVE_PROOF" }] }
+        let config_path = temp.join("config.json")?
+        std.sys.write_text(config_path, std.json.encode(config))?
+        let socket = temp.join("tmux.socket")?
+        let transcript_path = temp.join("terminal.log")?
+        let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env: Vec<str> = [
+            "PATH=$bin:$path", "HOME=${temp.path()}", "TERM=xterm-256color", "LC_ALL=C.UTF-8",
+            "NOWPLAYING_REAL_TMUX=$real_tmux", "NOWPLAYING_TMUX_SOCKET=$socket",
+            "NOWPLAYING_CONTRACT_MOCK=$mock", "NOWPLAYING_MOCK_CONFIG=$config_path",
+            "NOWPLAYING_MOCK_CALLS=$calls",
+        ]
+        tmux_run(real_tmux, socket, env, ["-f", "/dev/null", "new-session", "-d", "-s", "nowplaying-contract", "/bin/sh"])?
+        defer stop_server(real_tmux, socket)?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-left", ""])?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-right-length", "100"])?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-interval", "1"])?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-right", "before #{nowplaying} after"])?
+        let install = std.sys.command("/bin/bash")
+        install.args = ["$spaced_root/nowplaying.tmux"]
+        install.env = .Some(env.clone())
+        install.timeout_ns = 5000000000
+        let installed = std.sys.Process.run_status(install)?
+        assert installed.status == .Code { code: 0 }
+        assert installed.stderr == ""
+        let expected = "before #(\"$spaced_root/scripts/nowplaying.sh\" \"#{client_name}\") after\n"
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == expected
+        assert std.sys.Process.run_status(install)?.status == .Code { code: 0 }
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == expected
+        let driver = std.sys.command(script)
+        if std.os.target() is .Linux {
+            driver.args = ["-q", "-f", "-c", "exec \"$$NOWPLAYING_REAL_TMUX\" -S \"$$NOWPLAYING_TMUX_SOCKET\" attach-session -t nowplaying-contract", transcript_path.clone()]
+        } else {
+            driver.args = ["-q", "-F", transcript_path.clone(), real_tmux.clone(), "-S", socket.clone(), "attach-session", "-t", "nowplaying-contract"]
+        }
+        driver.env = .Some(env.clone())
+        let options = std.sys.SpawnOptions.piped()
+        options.stdout = .Null
+        options.stderr = .Null
+        let child = std.sys.spawn_io(driver, options)?
+        defer std.sys.IoChild.abort(move child)
+        wait_transcript(transcript_path, "Artist - NOWPLAYING_NATIVE_PROOF")?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "@nowplaying_playing_icon", "GLOBAL "])?
+        tmux_run(real_tmux, socket, env, ["set-option", "-t", "nowplaying-contract", "@nowplaying_playing_icon", "LOCAL  "])?
+        let transcript = wait_transcript(transcript_path, "LOCAL  Artist - NOWPLAYING_NATIVE_PROOF")?
+        if std.sys.Env.var("NOWPLAYING_TMUX_TRANSCRIPT") is .Some(destination) {
+            std.sys.write_text(destination, transcript)?
+        }
+    }
+}

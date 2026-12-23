@@ -1,0 +1,383 @@
+namespace contract
+
+priv struct Observation {
+    stdout: str,
+    calls: Vec<Call>,
+}
+
+priv fn sample() -> Config {
+    Config { players: [Player {}] }
+}
+
+priv fn option(name: str, value: str) -> OptionValue {
+    OptionValue { name: "@nowplaying_$name", value: value.clone() }
+}
+
+priv fn executable(path: str, content: str)
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn read_calls(directory: str) -> Vec<Call>
+needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let calls: Vec<Call> = []
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.name.ends_with(".json") {
+            calls.push(std.json.decode<Call>(std.sys.Fs.read_text("$directory/${entry.name}")?)?)
+        }
+    }
+    calls
+}
+
+priv fn has_refresh(calls: Vec<Call>) -> bool {
+    for call in calls {
+        if call.command == "tmux" && !call.args.is_empty() && call.args[0] == "refresh-client" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn observe(config: Config, target: str = "", wait_refresh: bool = false) -> Observation
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.r#test.Asserts }
+fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let temp = std.r#test.TempDir.with_prefix("nowplaying-contract-")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let bin = temp.join("bin")?
+    let calls_dir = temp.join("calls")?
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(calls_dir)?
+    for name in ["tmux", "uname", "sleep", "playerctl"] {
+        if name == "playerctl" && !config.playerctl_available { continue }
+        executable("$bin/$name", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" $name \"$$@\"\n")?
+    }
+    for pair in [("bash", "/bin/bash"), ("dirname", "/usr/bin/dirname"), ("date", "/bin/date")] {
+        std.sys.Fs.symlink(pair.1, "$bin/${pair.0}")?
+    }
+    let config_path = temp.join("config.json")?
+    std.sys.write_text(config_path, std.json.encode(config))?
+    let root = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_ROOT") ?? "../..")?
+    let mock = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_CONTRACT_MOCK") ?? "./mock")?
+    let spaced_root = temp.join("plugin with spaces;literal")?
+    std.sys.Fs.symlink(root, spaced_root)?
+    let command = std.sys.command("$spaced_root/scripts/nowplaying.sh")
+    command.args = [target.clone()]
+    command.timeout_ns = 5000000000
+    command.env = .Some([
+        "PATH=$bin", "HOME=${temp.path()}", "LC_ALL=C.UTF-8", "LANG=C.UTF-8",
+        "NOWPLAYING_CONTRACT_MOCK=$mock", "NOWPLAYING_MOCK_CONFIG=$config_path",
+        "NOWPLAYING_MOCK_CALLS=$calls_dir",
+    ])
+    let result = std.sys.Process.run_status(command)?
+    assert result.status == .Code { code: 0 }
+    assert result.stderr == ""
+    assert !result.timed_out
+    if wait_refresh {
+        let deadline = std.sys.Clock.now() + 3000000000
+        while !has_refresh(read_calls(calls_dir)?) && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    } else {
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    Observation { stdout: result.stdout, calls: read_calls(calls_dir)? }
+}
+
+priv fn assert_display(config: Config, expected: str)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.r#test.Asserts }
+fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let result = observe(config)?
+    assert result.stdout == expected
+}
+
+priv fn assert_rotation(actual: str, text: str, padding: str)
+needs { std.r#test.Asserts } {
+    let cycle = "$text$padding"
+    let doubled = "$cycle$cycle"
+    let rotations: Vec<str> = []
+    for index in 0..cycle.len() {
+        rotations.push("♪ ${doubled[index..index + 4]}\n")
+    }
+    assert rotations.contains(actual)
+}
+
+priv fn refresh_config() -> Config {
+    let config = sample()
+    config.global_options = [
+        option("scrollable_threshold", "4"), option("scrolling_enabled", "yes"),
+        option("auto_interval", "yes"),
+    ]
+    config
+}
+
+priv fn refresh_calls(calls: Vec<Call>) -> Vec<Call> {
+    let scheduled: Vec<Call> = []
+    for call in calls {
+        if call.command == "sleep" || (call.command == "tmux" && !call.args.is_empty() && call.args[0] == "refresh-client") {
+            scheduled.push(call.clone())
+        }
+    }
+    scheduled
+}
+
+test "default display and default paused and stopped icons" {
+    provide { std.sys.Host } {
+        assert_display(sample(), "♪ Artist - Title\n")?
+        for status in ["Paused", "Stopped"] {
+            let config = sample()
+            config.players = [Player { status: status.clone() }]
+            assert_display(config, "Artist - Title\n")?
+        }
+    }
+}
+
+test "custom playback icons" {
+    provide { std.sys.Host } {
+        for pair in [("Playing", "playing_icon"), ("Paused", "paused_icon"), ("Stopped", "stopped_icon")] {
+            let config = sample()
+            config.players = [Player { status: pair.0.clone() }]
+            config.global_options = [option(pair.1, "${pair.0}: ")]
+            assert_display(config, "${pair.0}: Artist - Title\n")?
+        }
+    }
+}
+
+test "partial and empty metadata" {
+    provide { std.sys.Host } {
+        for row in [("", "Title", "♪ Title\n"), ("Artist", "", "♪ Artist\n"), ("", "", "")] {
+            let config = sample()
+            config.players = [Player { artist: row.0.clone(), title: row.1.clone() }]
+            assert_display(config, row.2)?
+        }
+    }
+}
+
+test "playing precedes paused and stopped regardless of listing order" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [
+            Player { name: "stopped", status: "Stopped" },
+            Player { name: "paused", status: "Paused" },
+            Player { name: "playing with spaces;literal", title: "Chosen" },
+        ]
+        assert_display(config, "♪ Artist - Chosen\n")?
+    }
+}
+
+test "paused precedes stopped" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [
+            Player { name: "stopped", status: "Stopped" },
+            Player { name: "paused", status: "Paused", title: "Chosen" },
+        ]
+        assert_display(config, "Artist - Chosen\n")?
+    }
+}
+
+test "first playing player wins ties" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { name: "first", title: "First" }, Player { name: "second", title: "Second" }]
+        assert_display(config, "♪ Artist - First\n")?
+    }
+}
+
+test "final snapshot owns status artist and title" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { snapshot: .Some("Paused\u{1c}Fresh\u{1c}Snapshot") }]
+        config.global_options = [option("paused_icon", "paused ")]
+        assert_display(config, "paused Fresh - Snapshot\n")?
+    }
+}
+
+test "malformed and unknown snapshots are quiet" {
+    provide { std.sys.Host } {
+        for snapshot in ["plain", "Playing\u{1c}only", "Playing\u{1c}a\u{1c}b\u{1c}extra", "Unknown\u{1c}a\u{1c}b", ""] {
+            let config = sample()
+            config.players = [Player { snapshot: .Some(snapshot.clone()) }]
+            assert_display(config, "")?
+        }
+    }
+}
+
+test "metadata tabs carriage returns and newlines become spaces" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { artist: "A\tB\rC\nD", title: "E\tF\rG\nH" }]
+        assert_display(config, "♪ A B C D - E F G H\n")?
+    }
+}
+
+test "unicode metadata is preserved without scrolling" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { artist: "שלום", title: "音楽 🎵" }]
+        assert_display(config, "♪ שלום - 音楽 🎵\n")?
+    }
+}
+
+test "option absence global local and explicit empty are distinct" {
+    provide { std.sys.Host } {
+        let config = sample()
+        assert_display(config, "♪ Artist - Title\n")?
+        config.global_options = [option("playing_icon", "global ")]
+        assert_display(config, "global Artist - Title\n")?
+        config.local_options = [option("playing_icon", "local  ")]
+        assert_display(config, "local  Artist - Title\n")?
+        config.local_options = [option("playing_icon", "")]
+        assert_display(config, "Artist - Title\n")?
+        config.local_options = []
+        config.global_options = [option("playing_icon", "")]
+        assert_display(config, "Artist - Title\n")?
+    }
+}
+
+test "empty local numeric option defaults rather than reading global" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.global_options = [option("scrollable_threshold", "4")]
+        config.local_options = [option("scrollable_threshold", "")]
+        assert_display(config, "♪ Artist - Title\n")?
+    }
+}
+
+test "numeric threshold invalid values defaults clamps and leading zeros" {
+    provide { std.sys.Host } {
+        for row in [("", "♪ Artist - Title\n"), ("invalid", "♪ Artist - Title\n"), ("-2", "♪ Artist - Title\n"), ("0", "♪ A...\n"), ("3", "♪ A...\n"), ("4", "♪ A...\n"), ("7", "♪ Arti...\n"), ("0007", "♪ Arti...\n")] {
+            let config = sample()
+            config.global_options = [option("scrollable_threshold", row.0)]
+            assert_display(config, row.1)?
+        }
+    }
+}
+
+test "threshold counts unicode characters rather than utf8 bytes" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { artist: "", title: "אבגדהוזחט" }]
+        config.global_options = [option("scrollable_threshold", "7")]
+        assert_display(config, "♪ אבגד...\n")?
+        config.players = [Player { artist: "", title: "音楽🎵אב" }]
+        config.global_options = [option("scrollable_threshold", "5")]
+        assert_display(config, "♪ 音楽🎵אב\n")?
+    }
+}
+
+test "exact threshold fits without truncation or refresh" {
+    provide { std.sys.Host } {
+        let config = refresh_config()
+        config.players = [Player { artist: "", title: "abcd" }]
+        let result = observe(config, "client")?
+        assert result.stdout == "♪ abcd\n"
+        assert refresh_calls(result.calls).is_empty()
+    }
+}
+
+test "ascii scrolling returns a valid rotation for empty punctuation and space padding" {
+    provide { std.sys.Host } {
+        for padding in ["", "::", "   "] {
+            let config = sample()
+            config.players = [Player { artist: "", title: "abcdefghij" }]
+            config.global_options = [option("scrollable_threshold", "4"), option("scrolling_enabled", "yes"), option("scroll_padding", padding)]
+            assert_rotation(observe(config)?.stdout, "abcdefghij", padding)
+        }
+    }
+}
+
+test "invalid and bounded scroll speed remain quiet and render valid rotations" {
+    provide { std.sys.Host } {
+        for speed in ["", "invalid", "-2", "0", "1", "10", "11", "0007"] {
+            let config = sample()
+            config.players = [Player { artist: "", title: "abcdefghij" }]
+            config.global_options = [option("scrollable_threshold", "4"), option("scrolling_enabled", "yes"), option("scroll_speed", speed)]
+            assert_rotation(observe(config)?.stdout, "abcdefghij", "   ")
+        }
+    }
+}
+
+test "refresh preserves exact client spaces semicolon and validated interval" {
+    provide { std.sys.Host } {
+        let target = "/dev/pts/client with spaces;literal"
+        for row in [("invalid", "1"), ("", "1"), ("-2", "1"), ("0", "1"), ("3", "3")] {
+            let config = refresh_config()
+            config.players = [Player { artist: "", title: "abcdefghij" }]
+            config.global_options.push(option("playing_interval", row.0))
+            let result = observe(config, target, true)?
+            assert_rotation(result.stdout, "abcdefghij", "   ")
+            let scheduled = refresh_calls(result.calls)
+            assert scheduled.len() == 2
+            assert scheduled.contains(Call { command: "sleep", args: [row.1.clone()] })
+            assert scheduled.contains(Call { command: "tmux", args: ["refresh-client", "-t", target.clone(), "-S"] })
+        }
+    }
+}
+
+test "refresh requires client scrolling automatic mode long text and metadata" {
+    provide { std.sys.Host } {
+        for scenario in 0..5 {
+            let config = refresh_config()
+            let target = "client"
+            match scenario {
+                0 => { target = "" },
+                1 => { config.local_options = [option("scrolling_enabled", "no")] },
+                2 => { config.local_options = [option("auto_interval", "no")] },
+                3 => { config.local_options = [option("scrollable_threshold", "50")] },
+                _ => { config.players = [] },
+            }
+            let result = observe(config, target)?
+            assert refresh_calls(result.calls).is_empty()
+            match scenario {
+                1 => { assert result.stdout == "♪ A...\n" },
+                3 => { assert result.stdout == "♪ Artist - Title\n" },
+                4 => { assert result.stdout == "" },
+                _ => { assert_rotation(result.stdout, "Artist - Title", "   ") },
+            }
+        }
+    }
+}
+
+test "no players failed list missing playerctl unsupported platform and unknown status are quiet" {
+    provide { std.sys.Host } {
+        for scenario in 0..5 {
+            let config = sample()
+            match scenario {
+                0 => { config.players = [] },
+                1 => { config.fail_list = true },
+                2 => { config.playerctl_available = false },
+                3 => { config.platform = "Unsupported" },
+                _ => { config.players = [Player { status: "Buffering" }] },
+            }
+            assert_display(config, "")?
+        }
+    }
+}
+
+test "status and metadata command failures are quiet" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { fail_status: true }]
+        assert_display(config, "")?
+        config.players = [Player { fail_metadata: true }]
+        assert_display(config, "")?
+    }
+}
+
+test "failed player status does not hide later playing source" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [Player { name: "failed", fail_status: true }, Player { name: "healthy", title: "Chosen" }]
+        assert_display(config, "♪ Artist - Chosen\n")?
+    }
+}
+
+test "tmux failure uses built in display defaults quietly" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.fail_tmux = true
+        assert_display(config, "♪ Artist - Title\n")?
+    }
+}
