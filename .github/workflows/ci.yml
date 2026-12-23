@@ -24,7 +24,7 @@ jobs:
         run: mise run test
 
   macos:
-    name: macOS 15 arm64
+    name: macOS
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
