@@ -16,3 +16,6 @@
 
 # tmux
 *.log
+
+.blood/
+build/

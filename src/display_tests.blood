@@ -1,0 +1,114 @@
+namespace nowplaying.display
+
+priv fn title(text: str) -> Track {
+    Track { status: .Playing, artist: "", title: text.clone() }
+}
+
+priv fn rendered(text: str, width: u64, scrolling: bool = false, padding: str = "   ", offset: u64 = 0) -> Vec<u8> {
+    render(title(text), DisplayOptions { width, scrolling, padding: padding.clone(), icon: "" }, offset).bytes
+}
+
+test "adapter parser validates complete single line records" {
+    for record in ["", "Playing", "Playing\ta", "Playing\ta\tb\textra", "Unknown\ta\tb", "Playing\ta\nb\tc", "Paused\ta\rb\tc", "Playing\ta\tb\n"] {
+        assert parse_adapter(record).is_none()
+    }
+    for status in ["Playing", "Paused", "Stopped"] {
+        let .Some(track) = parse_adapter("$status\tArtist\tTitle") else { assert false; return }
+        assert playback(status) == .Some(track.status)
+        assert track.artist == "Artist"
+        assert track.title == "Title"
+    }
+}
+
+test "adapter parser retains empty fields" {
+    for record in ["Playing\t\t", "Paused\tArtist\t", "Stopped\t\tTitle"] {
+        assert parse_adapter(record).is_some()
+    }
+}
+
+test "snapshot parser rejects malformed separators and statuses" {
+    for record in ["", "Playing", "Playing\u{1c}a", "Playing\u{1c}a\u{1c}b\u{1c}c", "Unknown\u{1c}a\u{1c}b", "Playing\n\u{1c}a\u{1c}b"] {
+        assert parse_snapshot(record).is_none()
+    }
+}
+
+test "snapshot status and sanitized metadata come from one record" {
+    let .Some(track) = parse_snapshot("Paused\u{1c}A\tB\rC\nD\u{1c}E\tF\rG\nH") else { assert false; return }
+    assert track.status == .Paused
+    assert metadata(track) == "A B C D - E F G H"
+}
+
+test "metadata joins only populated fields" {
+    assert metadata(Track { status: .Stopped, artist: "Artist", title: "Title" }) == "Artist - Title"
+    assert metadata(Track { status: .Playing, artist: "Artist", title: "" }) == "Artist"
+    assert metadata(title("Title")) == "Title"
+    assert metadata(title("")) == ""
+}
+
+test "integer options default malformed input and parse decimal leading zeros" {
+    for value in ["", "invalid", "-2", "+2", " 7", "7 ", "1.5", "７", "18446744073709551616"] {
+        assert integer(value, 50, 4) == 50
+    }
+    assert integer("0007", 50, 4) == 7
+    assert integer("0008", 50, 4) == 8
+    assert integer("18446744073709551615", 50, 4) == std.u64.MAX
+}
+
+test "integer options clamp threshold speed and interval" {
+    assert integer("0", 50, 4) == 4
+    assert integer("3", 50, 4) == 4
+    assert integer("4", 50, 4) == 4
+    assert integer("0", 1, 1, 10) == 1
+    assert integer("11", 1, 1, 10) == 10
+    assert integer("0", 1, 1) == 1
+    assert integer("invalid", 0, 1) == 0
+}
+
+test "empty metadata emits no icon newline or scrolling" {
+    let result = render(title(""), DisplayOptions { scrolling: true, width: 4 }, 0)
+    assert result.bytes.is_empty()
+    assert !result.scrolling
+}
+
+test "unicode display and exact threshold count characters" {
+    assert character_count("音楽🎵אב") == 5
+    assert rendered("音楽🎵אב", 5) == std.bytes.of_str("音楽🎵אב\n")
+    assert rendered("שלום - 音楽 🎵", 50) == std.bytes.of_str("שלום - 音楽 🎵\n")
+    let result = render(title("abcd"), DisplayOptions { width: 4, scrolling: true }, 0)
+    assert !result.scrolling
+    assert result.bytes == std.bytes.of_str("♪ abcd\n")
+}
+
+test "unicode truncation keeps complete characters" {
+    assert rendered("אבגדהוזחט", 7) == std.bytes.of_str("אבגד...\n")
+    assert rendered("🎵音楽abcdef", 4) == std.bytes.of_str("🎵...\n")
+}
+
+test "ascii scrolling wraps through empty and nonempty padding" {
+    assert rendered("abcdef", 4, true, "", 5) == std.bytes.of_str("fabc\n")
+    assert rendered("abcdef", 4, true, "::", 6) == std.bytes.of_str("::ab\n")
+    assert rendered("abcdef", 4, true, "   ", 8) == std.bytes.of_str(" abc\n")
+    assert rendered("abcdef", 4, true, "::", 8) == std.bytes.of_str("abcd\n")
+}
+
+test "unicode scrolling retains legacy byte precision and character offsets" {
+    assert rendered("אבגדה", 4, true, "", 1) == std.bytes.of_str("בג\n")
+    assert rendered("A🎵bcdef", 4, true, "", 0) == [65, 240, 159, 142, 10]
+    assert rendered("A🎵bcdef", 4, true, "", 1) == std.bytes.of_str("🎵\n")
+    assert rendered("אבגדה", 4, true, "🎵", 5) == std.bytes.of_str("🎵\n")
+}
+
+test "scrolling removes trailing newlines like shell command substitution" {
+    assert rendered("abcdef", 4, true, "\n\n", 4) == std.bytes.of_str("ef\n")
+}
+
+test "large scrolling offsets and multiplied clocks wrap without a trap" {
+    assert scroll_offset(std.u64.MAX, 10) == std.u64.MAX - 9
+    assert rendered("abcdefghij", 4, true, "   ", std.u64.MAX) == rendered("abcdefghij", 4, true, "   ", std.u64.MAX % 13)
+}
+
+test "custom icons and whitespace remain exact" {
+    let result = render(title("Title"), DisplayOptions { icon: "paused  " }, 0)
+    assert result.bytes == std.bytes.of_str("paused  Title\n")
+    assert !result.scrolling
+}

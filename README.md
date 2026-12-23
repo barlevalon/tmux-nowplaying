@@ -2,6 +2,9 @@
 
 Show the currently playing track in your tmux status bar.
 
+This branch replaces the Bash runtime with a native Blood executable.
+Blood is pre-alpha. Build the executable before loading the plugin.
+
 - macOS: reads the system Now Playing state through MediaRemote.
 - Linux: reads MPRIS players through `playerctl`.
 
@@ -10,7 +13,12 @@ Show the currently playing track in your tmux status bar.
 ## Requirements
 
 - tmux 2.9+
-- macOS 10.15+ with Swift, or Linux with `playerctl`
+- Linux with `playerctl`, or macOS 15+ with Swift
+- Blood 0.0.19 and Clang 16+ to build. The executable does not need Blood at runtime.
+
+The Blood toolchain supports Linux x86-64-v3, Linux arm64, and macOS arm64.
+Intel macOS is a cross-compilation target, not a supported compiler host.
+This branch drops the previous macOS 10.15 minimum.
 
 Install `playerctl` on Linux:
 
@@ -32,21 +40,30 @@ sudo dnf install playerctl
 Add to `~/.tmux.conf`:
 
 ```tmux
-set -g @plugin 'barlevalon/tmux-nowplaying'
+set -g @plugin 'barlevalon/tmux-nowplaying#rewrite/blood'
 ```
 
-Press `prefix + I`.
+Press `prefix + I`, then build the executable:
 
-To pin a release, include the tag:
-
-```tmux
-set -g @plugin 'barlevalon/tmux-nowplaying#v1.1.1'
+```bash
+cd ~/.tmux/plugins/tmux-nowplaying
+mise trust
+mise install
+mise run build
 ```
+
+Reload your tmux configuration after the build. Rebuild after each plugin update.
+The plugin never downloads or compiles code at runtime.
+The `v1.1.1` tag still contains the previous Bash implementation.
 
 ### Manual
 
 ```bash
-git clone https://github.com/barlevalon/tmux-nowplaying ~/.tmux/plugins/tmux-nowplaying
+git clone --branch rewrite/blood https://github.com/barlevalon/tmux-nowplaying ~/.tmux/plugins/tmux-nowplaying
+cd ~/.tmux/plugins/tmux-nowplaying
+mise trust
+mise install
+mise run build
 ```
 
 Add to `~/.tmux.conf`:
@@ -102,6 +119,10 @@ set -g @nowplaying_scroll_speed 1
 set -g @nowplaying_scroll_padding "   "
 ```
 
+Numeric options use decimal notation, including leading zeros. Invalid or overflowing
+values use the default. Scrolling retains the previous byte-width behavior, which can
+split a multibyte character.
+
 ### Status refresh
 
 tmux refreshes `#(...)` commands on `status-interval`:
@@ -128,13 +149,8 @@ Test the plugin directly:
 ~/.tmux/plugins/tmux-nowplaying/scripts/nowplaying.sh
 ```
 
-Check executable permissions:
-
-```bash
-chmod +x ~/.tmux/plugins/tmux-nowplaying/nowplaying.tmux \
-  ~/.tmux/plugins/tmux-nowplaying/scripts/*.sh \
-  ~/.tmux/plugins/tmux-nowplaying/scripts/*.swift
-```
+If the executable is missing or out of date, run `mise run build` in the plugin directory.
+The status command does not build a missing executable.
 
 Linux checks:
 
@@ -160,6 +176,20 @@ tmux set-option -gu @nowplaying_scroll_padding
 tmux set-option -gu @nowplaying_auto_interval
 tmux set-option -gu @nowplaying_playing_interval
 ```
+
+## Development
+
+Run all checks with the pinned Blood compiler:
+
+```bash
+mise run test
+```
+
+Development checks require ShellCheck and the system `script` command as well as tmux.
+The tests include native Blood unit tests, executable contract tests with isolated
+command fixtures, and an isolated tmux server. Contract assertions and fixtures
+use Blood. Python is not required. ShellCheck checks the remaining shell entrypoints.
+The Swift adapter needs a separate macOS type check and live MediaRemote test.
 
 ## License
 

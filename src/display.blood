@@ -1,0 +1,125 @@
+namespace nowplaying.display
+
+@derive(Copy, std.Eq)
+pub enum Playback {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+pub struct Track {
+    status: Playback,
+    artist: str,
+    title: str,
+}
+
+pub struct DisplayOptions {
+    width: u64 = 50,
+    scrolling: bool = false,
+    padding: str = "   ",
+    icon: str = "♪ ",
+}
+
+pub struct Rendered {
+    bytes: Vec<u8>,
+    scrolling: bool,
+}
+
+pub fn playback(value: str) -> Option<Playback> {
+    match value {
+        "Playing" => .Some(.Playing),
+        "Paused" => .Some(.Paused),
+        "Stopped" => .Some(.Stopped),
+        _ => .None,
+    }
+}
+
+pub fn parse_adapter(record: str) -> Option<Track> {
+    if record.contains("\n") || record.contains("\r") { return .None }
+    let fields = record.split("\t")
+    if fields.len() != 3 { return .None }
+    let .Some(status) = playback(fields[0]) else { return .None }
+    .Some(Track { status, artist: fields[1].clone(), title: fields[2].clone() })
+}
+
+pub fn parse_snapshot(record: str) -> Option<Track> {
+    let fields = record.split("\u{1c}")
+    if fields.len() != 3 { return .None }
+    let .Some(status) = playback(fields[0]) else { return .None }
+    .Some(Track { status, artist: sanitize(fields[1]), title: sanitize(fields[2]) })
+}
+
+priv fn sanitize(value: str) -> str {
+    value.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
+
+pub fn integer(value: str, fallback: u64, minimum: u64, maximum: u64 = std.u64.MAX) -> u64 {
+    if value.is_empty() { return fallback }
+    for c in value.chars() {
+        if c < 48 || c > 57 { return fallback }
+    }
+    let parsed = std.num.parse_u64(value) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+    std.num.clamp(parsed, minimum, maximum)
+}
+
+pub fn metadata(track: Track) -> str {
+    if track.artist.is_empty() { return track.title.clone() }
+    if track.title.is_empty() { return track.artist.clone() }
+    "${track.artist} - ${track.title}"
+}
+
+pub fn character_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn character_offset(text: str, count: u64) -> u64 {
+    let byte: u64 = 0
+    let index: u64 = 0
+    while byte < text.len() && index < count {
+        byte += std.text.decode_char(text, byte).len
+        index += 1
+    }
+    byte
+}
+
+@overflow(wrap)
+pub fn scroll_offset(seconds: u64, speed: u64) -> u64 {
+    seconds * speed
+}
+
+priv fn scroll_bytes(text: str, width_bytes: u64, padding: str, offset_chars: u64) -> Vec<u8> {
+    let cycle = "$text$padding"
+    let start = character_offset(cycle, offset_chars % character_count(cycle))
+    let padded = "$cycle$text"
+    let available = padded.len() - start
+    let end = start + std.num.min(width_bytes, available)
+    while end > start && padded.byte(end - 1) == 10 { end -= 1 }
+    let bytes: Vec<u8> = []
+    for index in start..end { bytes.push(padded.byte(index)) }
+    bytes
+}
+
+pub fn render(track: Track, options: DisplayOptions, offset: u64) -> Rendered {
+    let text = metadata(track)
+    if text.is_empty() { return Rendered { bytes: [], scrolling: false } }
+    let long = character_count(text) > options.width
+    let scrolling = long && options.scrolling
+    let body = if scrolling {
+        scroll_bytes(text, options.width, options.padding, offset)
+    } else if long {
+        let end = character_offset(text, options.width - 3)
+        std.bytes.of_str("${text[0..end]}...")
+    } else {
+        std.bytes.of_str(text)
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(options.icon)
+    bytes.push_bytes(body)
+    bytes.push_byte(10)
+    Rendered { bytes: std.bytes.Bytes.into_vec(move bytes), scrolling }
+}

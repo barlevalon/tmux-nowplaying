@@ -1,39 +1,47 @@
 # Agent instructions for tmux-nowplaying
 
 ## Project shape
-- tmux plugin entrypoint: `nowplaying.tmux`
-- Runtime script: `scripts/nowplaying.sh`
-- Shared shell helpers: `scripts/helpers.sh`
-- Platform adapters:
-  - macOS: `scripts/nowplaying_mediaremote.swift`
-  - Linux: `scripts/nowplaying_linux.sh`
+- TPM entrypoint: `nowplaying.tmux`
+- Runtime launcher: `scripts/nowplaying.sh`
+- Native Blood runtime: `src/`
+- macOS adapter: `scripts/nowplaying_mediaremote.swift`
+- Executable contract tests and command fixtures: `tests/contract/`
+- Blood compiler pin and build tasks: `mise.toml`
 
-## Test commands
-- Test suite: `./scripts/test.sh`
-- Main script: `./scripts/nowplaying.sh`
+## Verification
+- Full checks: `mise run test`
+- Build: `mise run build`
+- Unit tests: `mise exec -- blood test --engine native`
+- Executable contracts: `./scripts/contract.sh`
+- Baseline comparison: `NOWPLAYING_ROOT=/path/to/old/plugin ./scripts/contract.sh`
 - Shell syntax: `bash -n nowplaying.tmux scripts/*.sh`
-- Linux adapter: `./scripts/nowplaying_linux.sh` (requires `playerctl` and a playing MPRIS source)
-- macOS adapter: `swift scripts/nowplaying_mediaremote.swift`
-- tmux integration: source the plugin from a tmux session and render `#{nowplaying}` in `status-left` or `status-right`
-- Permissions check: scripts intended to execute must stay mode `755`
+- Shell lint: `shellcheck -x nowplaying.tmux scripts/*.sh`
+- macOS adapter: `swiftc -typecheck scripts/nowplaying_mediaremote.swift`
+- A missing executable must never trigger a download or build from the status command.
 
-## Compatibility targets
+Run `blood test` during development. Finish with `blood check`, `blood lint`,
+and `blood build`. Contract tests must drive the built executable through its
+launcher, not replace it with imports of production helpers. Keep test logic and
+fixtures in Blood. Shell scripts only coordinate tools and route test commands.
+
+## Compatibility
 - tmux 2.9+
-- macOS 10.15+ with Swift runtime and MediaRemote private framework
-- Linux with D-Bus/MPRIS via `playerctl`
+- Linux with D-Bus/MPRIS through `playerctl`
+- macOS 15+ with Swift and the MediaRemote private framework
+- Blood 0.0.19 and Clang 16+ for builds. No compiler at runtime.
+- This experimental branch intentionally raises the previous macOS 10.15 minimum.
 
-## Code style
-- Shell: bash, `[[ ]]`, quote variables, handle paths with spaces, keep user-facing stderr quiet.
-- Swift: no external dependencies, safe optional handling, exit non-zero for adapter failure.
-- tmux options: read with `tmux show-option -gqv` or `get_tmux_option`; preserve user overrides.
-- Adapter output: single line `Status<TAB>Artist<TAB>Title`; empty output means “nothing renderable now playing”.
-- Dependencies: do not add runtime dependencies beyond Swift on macOS and `playerctl` on Linux.
+## Runtime behavior
+- Keep the status command's stderr quiet for platform, metadata, and tmux failures.
+- Respect local tmux options before global options, including explicit empty strings.
+- Adapter output is one line: `Status<TAB>Artist<TAB>Title`.
+- Empty metadata means no display. Recognize Playing, Paused, and Stopped.
+- Preserve exact player and client arguments. Do not interpolate them into shell code.
+- Do not add a daemon, cache, fallback Bash runtime, or new runtime library.
+- Executable shell and Swift files must stay mode `755`.
 
-## Documentation rules
-- Keep `README.md` short and user-facing: install, usage, options, troubleshooting.
-- Do not document options that current code cannot actually render.
-- Keep platform-specific claims tied to the current adapter implementations.
-
-## Git hygiene
-- Do not add compatibility symlinks for agent files (`AGENT.md`, `CLAUDE.md`). `AGENTS.md` is the source of truth.
+## Documentation and Git
+- Keep `README.md` user-facing. Document only behavior that the code supports.
+- Tie platform claims to actual verification. Linux mocks do not prove MediaRemote works.
+- Keep `AGENTS.md` as the only agent-instruction filename.
 - Do not mention AI tools or agents in commits, PRs, changelog entries, or code comments.
