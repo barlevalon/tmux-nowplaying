@@ -56,7 +56,7 @@ test "TPM installs idempotently and renders the native status command in an atta
         std.sys.Fs.make_dir_all(long_tmpdir)?
         let patch = std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "TMPDIR", long_tmpdir)?
         provide { std.sys.Env.Overlay(move patch) } {
-            let temp = std.r#test.TempDir.with_prefix("nowplaying-tmux-")?
+            let temp = std.r#test.TempDir.new_in("/tmp", "nowplaying-tmux-")?
             defer std.r#test.TempDir.close_quiet(move temp)
             let root = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_ROOT") ?? "../..")?
             let mock = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_CONTRACT_MOCK") ?? "./mock")?
