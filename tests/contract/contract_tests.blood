@@ -61,12 +61,27 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let root = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_ROOT") ?? "../..")?
     let mock = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_CONTRACT_MOCK") ?? "./mock")?
     let spaced_root = temp.join("plugin with spaces;literal")?
-    std.sys.Fs.symlink(root, spaced_root)?
+    if config.platform == "Darwin" {
+        std.sys.Fs.make_dir_all("$spaced_root/scripts")?
+        for name in ["nowplaying.sh", "helpers.sh"] {
+            let source = "$root/scripts/$name"
+            if std.sys.Fs.exists(source)? {
+                std.sys.Fs.copy_file(source, "$spaced_root/scripts/$name")?
+            }
+        }
+        if std.sys.Fs.exists("$root/build/nowplaying")? {
+            std.sys.Fs.make_dir_all("$spaced_root/build")?
+            std.sys.Fs.copy_file("$root/build/nowplaying", "$spaced_root/build/nowplaying")?
+        }
+        executable("$spaced_root/scripts/nowplaying_mediaremote.swift", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" mediaremote\n")?
+    } else {
+        std.sys.Fs.symlink(root, spaced_root)?
+    }
     let command = std.sys.command("$spaced_root/scripts/nowplaying.sh")
-    command.args = [target.clone()]
+    command.args = if target.is_empty() { [] } else { [target.clone()] }
     command.timeout_ns = 5000000000
     command.env = .Some([
-        "PATH=$bin", "HOME=${temp.path()}", "LC_ALL=C.UTF-8", "LANG=C.UTF-8",
+        "PATH=$bin", "HOME=${temp.path()}", "LC_ALL=${utf8_locale()}", "LANG=${utf8_locale()}",
         "NOWPLAYING_CONTRACT_MOCK=$mock", "NOWPLAYING_MOCK_CONFIG=$config_path",
         "NOWPLAYING_MOCK_CALLS=$calls_dir",
     ])
@@ -379,5 +394,67 @@ test "tmux failure uses built in display defaults quietly" {
         let config = sample()
         config.fail_tmux = true
         assert_display(config, "♪ Artist - Title\n")?
+    }
+}
+
+test "Linux selection takes one coherent metadata snapshot within its call budget" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.players = [
+            Player { name: "paused", status: "Paused" },
+            Player { name: "playing with spaces;literal", title: "Chosen" },
+        ]
+        let result = observe(config)?
+        assert result.stdout == "♪ Artist - Chosen\n"
+        let player_calls: Vec<Call> = []
+        let snapshots: Vec<Call> = []
+        for call in result.calls {
+            if call.command != "playerctl" { continue }
+            player_calls.push(call.clone())
+            if call.args.len() > 2 && call.args[2] == "metadata" { snapshots.push(call.clone()) }
+        }
+        assert player_calls.len() == 4
+        assert snapshots == [Call {
+            command: "playerctl",
+            args: ["-p", "playing with spaces;literal", "metadata", "--format", "{{status}}\u{1c}{{artist}}\u{1c}{{title}}"],
+        }]
+    }
+}
+
+test "Darwin locates the adjacent adapter from the executable path without querying playerctl" {
+    provide { std.sys.Host } {
+        for row in [("Playing", "♪ "), ("Paused", ""), ("Stopped", "")] {
+            let config = sample()
+            config.platform = "Darwin"
+            config.adapter_record = "${row.0}\tMac Artist\tMac Title"
+            let result = observe(config)?
+            assert result.stdout == "${row.1}Mac Artist - Mac Title\n"
+            let adapters: Vec<Call> = []
+            for call in result.calls {
+                assert call.command != "playerctl"
+                if call.command == "mediaremote" { adapters.push(call.clone()) }
+            }
+            assert adapters == [Call { command: "mediaremote", args: [] }]
+        }
+    }
+}
+
+test "Darwin rejects malformed adapter records quietly" {
+    provide { std.sys.Host } {
+        for record in ["", "plain", "Playing\tArtist", "Playing\tArtist\tTitle\textra", "Unknown\tArtist\tTitle", "Playing\tArtist\nLine\tTitle", "Playing\tArtist\rLine\tTitle"] {
+            let config = sample()
+            config.platform = "Darwin"
+            config.adapter_record = record.clone()
+            assert_display(config, "")?
+        }
+    }
+}
+
+test "Darwin adapter process failure stays quiet" {
+    provide { std.sys.Host } {
+        let config = sample()
+        config.platform = "Darwin"
+        config.fail_adapter = true
+        assert_display(config, "")?
     }
 }

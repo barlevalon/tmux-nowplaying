@@ -26,6 +26,12 @@ pub struct Config {
     fail_list: bool = false,
     playerctl_available: bool = true,
     fail_tmux: bool = false,
+    adapter_record: str = "Playing\tArtist\tTitle",
+    fail_adapter: bool = false,
+}
+
+priv fn utf8_locale() -> str {
+    if std.os.target() is .Linux { "C.UTF-8" } else { "en_US.UTF-8" }
 }
 
 @derive(std.Json, std.Eq, std.Show)

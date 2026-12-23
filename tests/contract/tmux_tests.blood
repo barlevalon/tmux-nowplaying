@@ -22,6 +22,16 @@ needs { std.sys.Process } fails { std.sys.IoError } {
     let _ = std.sys.Process.run_status(command)?
 }
 
+priv fn status_writes(calls: Vec<Call>) -> u64 {
+    let count: u64 = 0
+    for call in calls {
+        if call.command == "tmux" && call.args.len() >= 3 && call.args[0] == "set-option" {
+            count += 1
+        }
+    }
+    count
+}
+
 priv fn wait_transcript(path: str, expected: str) -> str
 needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
 fails { std.sys.IoError, std.Malformed } {
@@ -55,7 +65,7 @@ test "TPM installs idempotently and renders the native status command in an atta
         for name in ["playerctl", "uname", "sleep"] {
             executable("$bin/$name", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" $name \"$$@\"\n")?
         }
-        executable("$bin/tmux", "#!/bin/sh\nexec \"$$NOWPLAYING_REAL_TMUX\" -S \"$$NOWPLAYING_TMUX_SOCKET\" \"$$@\"\n")?
+        executable("$bin/tmux", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" real-tmux \"$$@\"\n")?
         let config = Config { players: [Player { title: "NOWPLAYING_NATIVE_PROOF" }] }
         let config_path = temp.join("config.json")?
         std.sys.write_text(config_path, std.json.encode(config))?
@@ -63,14 +73,14 @@ test "TPM installs idempotently and renders the native status command in an atta
         let transcript_path = temp.join("terminal.log")?
         let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let env: Vec<str> = [
-            "PATH=$bin:$path", "HOME=${temp.path()}", "TERM=xterm-256color", "LC_ALL=C.UTF-8",
+            "PATH=$bin:$path", "HOME=${temp.path()}", "TERM=xterm-256color", "LC_ALL=${utf8_locale()}",
             "NOWPLAYING_REAL_TMUX=$real_tmux", "NOWPLAYING_TMUX_SOCKET=$socket",
             "NOWPLAYING_CONTRACT_MOCK=$mock", "NOWPLAYING_MOCK_CONFIG=$config_path",
             "NOWPLAYING_MOCK_CALLS=$calls",
         ]
         tmux_run(real_tmux, socket, env, ["-f", "/dev/null", "new-session", "-d", "-s", "nowplaying-contract", "/bin/sh"])?
         defer stop_server(real_tmux, socket)?
-        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-left", ""])?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-left", "left #{nowplaying} / #{nowplaying}"])?
         tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-right-length", "100"])?
         tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-interval", "1"])?
         tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-right", "before #{nowplaying} after"])?
@@ -81,10 +91,22 @@ test "TPM installs idempotently and renders the native status command in an atta
         let installed = std.sys.Process.run_status(install)?
         assert installed.status == .Code { code: 0 }
         assert installed.stderr == ""
-        let expected = "before #(\"$spaced_root/scripts/nowplaying.sh\" \"#{client_name}\") after\n"
-        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == expected
+        let expansion = "#(\"$spaced_root/scripts/nowplaying.sh\" \"#{client_name}\")"
+        let left = "left $expansion / $expansion"
+        let right = "before $expansion after"
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-left"])? == "$left\n"
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == "$right\n"
+        assert status_writes(read_calls(calls)?) == 2
         assert std.sys.Process.run_status(install)?.status == .Code { code: 0 }
-        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == expected
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-left"])? == "$left\n"
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == "$right\n"
+        assert status_writes(read_calls(calls)?) == 2
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-right", "#{nowplaying } and #{other}"])?
+        assert std.sys.Process.run_status(install)?.status == .Code { code: 0 }
+        assert tmux_run(real_tmux, socket, env, ["show-option", "-gqv", "status-right"])? == "#{nowplaying } and #{other}\n"
+        assert status_writes(read_calls(calls)?) == 2
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-left", ""])?
+        tmux_run(real_tmux, socket, env, ["set-option", "-g", "status-right", right.clone()])?
         let driver = std.sys.command(script)
         if std.os.target() is .Linux {
             driver.args = ["-q", "-f", "-c", "exec \"$$NOWPLAYING_REAL_TMUX\" -S \"$$NOWPLAYING_TMUX_SOCKET\" attach-session -t nowplaying-contract", transcript_path.clone()]

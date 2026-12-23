@@ -11,4 +11,4 @@ mise exec -- blood check
 mise exec -- blood lint
 mkdir -p build
 mise exec -- blood build -o build/nowplaying
-./scripts/contract.sh
+/bin/bash ./scripts/contract.sh
