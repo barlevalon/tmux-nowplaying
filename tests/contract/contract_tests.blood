@@ -72,8 +72,10 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad } {
         if std.sys.Fs.exists("$root/build/nowplaying")? {
             std.sys.Fs.make_dir_all("$spaced_root/build")?
             std.sys.Fs.copy_file("$root/build/nowplaying", "$spaced_root/build/nowplaying")?
+            executable("$spaced_root/build/nowplaying_mediaremote", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" mediaremote\n")?
+        } else {
+            executable("$spaced_root/scripts/nowplaying_mediaremote.swift", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" mediaremote\n")?
         }
-        executable("$spaced_root/scripts/nowplaying_mediaremote.swift", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" mediaremote\n")?
     } else {
         std.sys.Fs.symlink(root, spaced_root)?
     }

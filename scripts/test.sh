@@ -9,6 +9,5 @@ shellcheck -x nowplaying.tmux scripts/*.sh
 mise exec -- blood test --engine native
 mise exec -- blood check
 mise exec -- blood lint
-mkdir -p build
-mise exec -- blood build -o build/nowplaying
+mise exec -- /bin/bash ./scripts/build.sh
 /bin/bash ./scripts/contract.sh

@@ -4,7 +4,8 @@
 - TPM entrypoint: `nowplaying.tmux`
 - Runtime launcher: `scripts/nowplaying.sh`
 - Native Blood runtime: `src/`
-- macOS adapter: `scripts/nowplaying_mediaremote.swift`
+- macOS adapter source: `scripts/nowplaying_mediaremote.swift`
+- Native build recipe: `scripts/build.sh`, including `build/nowplaying_mediaremote` on macOS
 - Executable contract tests and command fixtures: `tests/contract/`
 - Blood compiler pin and build tasks: `mise.toml`
 
@@ -27,7 +28,7 @@ fixtures in Blood. Shell scripts only coordinate tools and route test commands.
 ## Compatibility
 - tmux 2.9+
 - Linux with D-Bus/MPRIS through `playerctl`
-- macOS 15+ with Swift and the MediaRemote private framework
+- macOS 15+ on Apple Silicon with the MediaRemote private framework. Swift is a build dependency only.
 - Blood 0.0.19 and Clang 16+ for builds. No compiler at runtime.
 - This experimental branch intentionally raises the previous macOS 10.15 minimum.
 

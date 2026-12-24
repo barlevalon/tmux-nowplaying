@@ -3,7 +3,7 @@
 
 [tasks.build]
 description = "Build the native status command"
-run = "mkdir -p build && blood build -o build/nowplaying"
+run = "./scripts/build.sh"
 
 [tasks.test]
 description = "Run unit, contract, and tmux integration tests"

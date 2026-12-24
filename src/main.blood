@@ -49,10 +49,10 @@ priv fn macos_track() -> Option<display.Track> needs { std.sys.Process } {
     let binary = std.sys.Process.self_path() catch {
         std.sys.IoError { .. } => { return .None },
     }
-    let root = try { std.path.parent(std.path.parent(binary)?)? } catch {
+    let directory = std.path.parent(binary) catch {
         std.NotFound { .. } => { return .None },
     }
-    let .Some(record) = capture(std.path.join(root, "scripts/nowplaying_mediaremote.swift"), []) else { return .None }
+    let .Some(record) = capture(std.path.join(directory, "nowplaying_mediaremote"), []) else { return .None }
     display.parse_adapter(record)
 }
 

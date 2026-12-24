@@ -13,8 +13,9 @@ Blood is pre-alpha. Build the executable before loading the plugin.
 ## Requirements
 
 - tmux 2.9+
-- Linux with `playerctl`, or macOS 15+ with Swift
-- Blood 0.0.19 and Clang 16+ to build. The executable does not need Blood at runtime.
+- Linux with `playerctl`, or macOS 15+ on Apple Silicon
+- Blood 0.0.19 and Clang 16+ to build. macOS builds also need Swift.
+- No compiler is needed at runtime.
 
 The Blood toolchain supports Linux x86-64-v3, Linux arm64, and macOS arm64.
 Intel macOS is a cross-compilation target, not a supported compiler host.
@@ -160,10 +161,10 @@ playerctl -l
 playerctl metadata
 ```
 
-macOS check:
+macOS adapter check:
 
 ```bash
-swift --version
+~/.tmux/plugins/tmux-nowplaying/build/nowplaying_mediaremote
 ```
 
 If scrolling settings remain after removing them from your config, unset the tmux options:
@@ -189,7 +190,7 @@ Development checks require ShellCheck and the system `script` command as well as
 The tests include native Blood unit tests, executable contract tests with isolated
 command fixtures, and an isolated tmux server. Contract assertions and fixtures
 use Blood. Python is not required. ShellCheck checks the remaining shell entrypoints.
-The Swift adapter needs a separate macOS type check and live MediaRemote test.
+The macOS build compiles the Swift adapter. Live MediaRemote playback needs a separate test on a Mac.
 
 ## License
 
