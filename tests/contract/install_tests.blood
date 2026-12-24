@@ -1,0 +1,221 @@
+namespace contract
+
+@derive(Copy, std.Eq)
+priv enum ArchiveFault {
+    None,
+    Checksum,
+    MissingChecksum,
+    DuplicateChecksum,
+    Version,
+    MissingBinary,
+    MissingHelper,
+    Download,
+    SymlinkBuild,
+}
+
+priv fn tool(program: str, args: Vec<str>) -> str
+needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let result = std.sys.Process.run_status(command)?
+    assert result.status == .Code { code: 0 }
+    assert !result.timed_out
+    result.stdout.clone()
+}
+
+priv struct InstallCase {
+    config: Config = Config {},
+    host: str = "linux-x86_64",
+    fault: ArchiveFault = .None,
+    network: bool = false,
+    succeeds: bool = true,
+}
+
+priv fn install_case(setup: InstallCase)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let config = setup.config
+    let host = setup.host
+    let fault = setup.fault
+    let network = setup.network
+    let temp = std.r#test.TempDir.with_prefix("nowplaying-install-")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.sys.Fs.resolve("../..")?
+    let mock = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_CONTRACT_MOCK") ?? "./mock")?
+    let plugin = temp.join("plugin with spaces;literal")?
+    let archives = temp.join("archives with spaces;literal")?
+    let payload = temp.join("payload")?
+    let bin = temp.join("bin")?
+    let calls = temp.join("calls")?
+    for path in ["$plugin/scripts", "$plugin/build", archives.clone(), payload.clone(), bin.clone(), calls.clone()] {
+        std.sys.Fs.make_dir_all(path)?
+    }
+    let version = std.sys.Fs.read_text("$root/VERSION")?.trim()
+    std.sys.Fs.copy_file("$root/scripts/install.sh", "$plugin/scripts/install.sh")?
+    std.sys.write_text("$plugin/VERSION", "$version\n")?
+    std.sys.write_text("$plugin/build/nowplaying", "previous executable")?
+    std.sys.write_text("$plugin/build/nowplaying_mediaremote", "previous adapter")?
+    std.sys.write_text("$plugin/untouched", "leave this file")?
+    let archive = "tmux-nowplaying-v$version-$host.tar.gz"
+    let members: Vec<str> = ["VERSION", "LICENSE", "BLOOD-LICENSE.txt", "UNICODE-LICENSE.txt", "RUNTIME.txt", "unrelated.txt"]
+    for member in members {
+        std.sys.write_text("$payload/$member", if member == "VERSION" { "$version\n" } else { "$member\n" })?
+    }
+    if fault == .Version { std.sys.write_text("$payload/VERSION", "99.0.0\n")? }
+    if fault != .MissingBinary {
+        std.sys.Fs.copy_file(mock, "$payload/nowplaying")?
+        members.push("nowplaying")
+    }
+    if host == "macos-arm64" && fault != .MissingHelper {
+        std.sys.Fs.copy_file(mock, "$payload/nowplaying_mediaremote")?
+        members.push("nowplaying_mediaremote")
+    }
+    let args: Vec<str> = ["-czf", "$archives/$archive", "-C", payload.clone()]
+    for member in members { args.push(member.clone()) }
+    tool("tar", args)?
+    let checksum = if std.os.target() is .Linux {
+        tool("sha256sum", ["$archives/$archive"])?
+    } else {
+        tool("shasum", ["-a", "256", "$archives/$archive"])?
+    }
+    let hash = checksum.split(" ")[0].clone()
+    let entry = "$hash  $archive\n"
+    std.sys.write_text("$archives/SHA256SUMS.txt", match fault {
+        .Checksum => "0000000000000000000000000000000000000000000000000000000000000000  $archive\n",
+        .MissingChecksum => "",
+        .DuplicateChecksum => "$entry$entry",
+        _ => entry.clone(),
+    })?
+    if fault == .SymlinkBuild {
+        std.sys.Fs.rename("$plugin/build", "$plugin/outside")?
+        std.sys.Fs.symlink("$plugin/outside", "$plugin/build")?
+    }
+    for name in ["uname", "getconf", "sw_vers", "curl", "blood", "clang", "swift", "swiftc", "mise"] {
+        executable("$bin/$name", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" $name \"$$@\"\n")?
+    }
+    let config_path = temp.join("config.json")?
+    let configured = config.clone()
+    configured.download_source = if fault == .Download { "" } else { archives.clone() }
+    configured.release_version = version.clone()
+    std.sys.write_text(config_path, std.json.encode(configured))?
+    let command = std.sys.command("/bin/bash")
+    command.args = ["$plugin/scripts/install.sh"]
+    if !network { command.args = ["$plugin/scripts/install.sh", "--archive-dir", archives.clone()] }
+    command.timeout_ns = 10000000000
+    command.env = .Some([
+        "PATH=$bin:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}",
+        "HOME=${temp.path()}", "NOWPLAYING_CONTRACT_MOCK=$mock",
+        "NOWPLAYING_MOCK_CONFIG=$config_path", "NOWPLAYING_MOCK_CALLS=$calls",
+    ])
+    let result = std.sys.Process.run_status(command)?
+    assert !result.timed_out
+    if setup.succeeds {
+        assert result.status == .Code { code: 0 }
+        assert std.sys.Fs.read("$plugin/build/nowplaying")? == std.sys.Fs.read(mock)?
+        assert std.sys.Fs.read_text("$plugin/build/VERSION")? == "$version\n"
+        tool("test", ["-x", "$plugin/build/nowplaying"])?
+        if host == "macos-arm64" {
+            assert std.sys.Fs.read("$plugin/build/nowplaying_mediaremote")? == std.sys.Fs.read(mock)?
+            tool("test", ["-x", "$plugin/build/nowplaying_mediaremote"])?
+        }
+    } else {
+        assert result.status != .Code { code: 0 }
+        assert !result.stderr.is_empty()
+        assert std.sys.Fs.read_text("$plugin/build/nowplaying")? == "previous executable"
+        assert std.sys.Fs.read_text("$plugin/build/nowplaying_mediaremote")? == "previous adapter"
+    }
+    assert std.sys.Fs.read_text("$plugin/untouched")? == "leave this file"
+    assert !std.sys.Fs.exists("$plugin/unrelated.txt")?
+    assert !std.sys.Fs.exists("$plugin/build/unrelated.txt")?
+    for directory in [plugin.clone(), "$plugin/build"] {
+        for entry in std.sys.Fs.list(directory)? { assert !entry.name.starts_with(".nowplaying-install.") }
+    }
+    let downloads: u64 = 0
+    let compilers: Vec<str> = ["blood", "clang", "swift", "swiftc", "mise"]
+    for call in read_calls(calls)? {
+        assert !compilers.contains(call.command)
+        if call.command == "curl" {
+            downloads += 1
+            assert call.args.contains("--proto")
+            assert call.args.contains("--proto-redir")
+            assert call.args.contains("=https")
+        }
+    }
+    if !network { assert downloads == 0 }
+    if network && fault == .None { assert downloads == 2 }
+}
+
+test "installer selects each supported native archive without a compiler" {
+    provide { std.sys.Host } {
+        for row in [("Linux", "x86_64", "linux-x86_64"), ("Linux", "aarch64", "linux-arm64"), ("Darwin", "arm64", "macos-arm64")] {
+            install_case(InstallCase { config: Config { platform: row.0.clone(), architecture: row.1.clone() }, host: row.2.clone() })?
+        }
+    }
+}
+
+test "installer accepts newer glibc and macOS versions" {
+    provide { std.sys.Host } {
+        install_case(InstallCase { config: Config { libc_version: "glibc 2.43" } })?
+        install_case(InstallCase { config: Config { platform: "Darwin", architecture: "arm64", macos_version: "27.2.1" }, host: "macos-arm64" })?
+    }
+}
+
+test "installer default download pins the repository version and uses HTTPS" {
+    provide { std.sys.Host } { install_case(InstallCase { network: true })? }
+}
+
+test "installer preserves existing binaries on checksum payload version or download failure" {
+    provide { std.sys.Host } {
+        let faults: Vec<ArchiveFault> = [.Checksum, .MissingChecksum, .DuplicateChecksum, .MissingBinary, .Version]
+        for fault in faults { install_case(InstallCase { fault, succeeds: false })? }
+        install_case(InstallCase { config: Config { platform: "Darwin", architecture: "arm64" }, host: "macos-arm64", fault: .MissingHelper, succeeds: false })?
+        install_case(InstallCase { fault: .Download, network: true, succeeds: false })?
+    }
+}
+
+test "installer rejects unsupported hosts and libc without replacing an existing binary" {
+    provide { std.sys.Host } {
+        for config in [
+            Config { platform: "Darwin", architecture: "x86_64" },
+            Config { platform: "Windows" },
+            Config { libc_version: "glibc 2.35" },
+            Config { libc_version: "musl 1.2.5" },
+            Config { platform: "Darwin", architecture: "arm64", macos_version: "14.7" },
+        ] { install_case(InstallCase { config: config.clone(), succeeds: false })? }
+    }
+}
+
+test "installer refuses a symlinked build directory" {
+    provide { std.sys.Host } { install_case(InstallCase { fault: .SymlinkBuild, succeeds: false })? }
+}
+
+test "packaging rejects a mismatched version tag before invoking build tools" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("nowplaying-tag-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve("../..")?
+        let mock = std.sys.Fs.resolve(std.sys.Env.var("NOWPLAYING_CONTRACT_MOCK") ?? "./mock")?
+        let bin = temp.join("bin")?
+        let calls = temp.join("calls")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(calls)?
+        for name in ["blood", "mise"] {
+            executable("$bin/$name", "#!/bin/sh\nexec \"$$NOWPLAYING_CONTRACT_MOCK\" $name \"$$@\"\n")?
+        }
+        let config = temp.join("config.json")?
+        std.sys.write_text(config, std.json.encode(Config {}))?
+        let command = std.sys.command("/bin/bash")
+        command.args = ["$root/scripts/package.sh"]
+        command.timeout_ns = 10000000000
+        command.env = .Some([
+            "PATH=$bin:/usr/bin:/bin", "HOME=${temp.path()}",
+            "GITHUB_REF_TYPE=tag", "GITHUB_REF_NAME=v-mismatch",
+            "NOWPLAYING_CONTRACT_MOCK=$mock", "NOWPLAYING_MOCK_CONFIG=$config", "NOWPLAYING_MOCK_CALLS=$calls",
+        ])
+        let result = std.sys.Process.run_status(command)?
+        assert result.status != .Code { code: 0 }
+        assert !result.timed_out
+        assert result.stderr.contains("Tag must match VERSION")
+        assert read_calls(calls)?.is_empty()
+    }
+}

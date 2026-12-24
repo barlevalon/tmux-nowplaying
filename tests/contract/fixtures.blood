@@ -1,0 +1,46 @@
+namespace contract
+
+@derive(std.Json)
+pub struct Player {
+    name: str = "player.instance",
+    status: str = "Playing",
+    artist: str = "Artist",
+    title: str = "Title",
+    snapshot: Option<str> = .None,
+    fail_status: bool = false,
+    fail_metadata: bool = false,
+}
+
+@derive(std.Json)
+pub struct OptionValue {
+    name: str,
+    value: str,
+}
+
+@derive(std.Json)
+pub struct Config {
+    platform: str = "Linux",
+    architecture: str = "x86_64",
+    libc_version: str = "glibc 2.36",
+    macos_version: str = "15.0",
+    download_source: str = "",
+    release_version: str = "",
+    players: Vec<Player> = [],
+    global_options: Vec<OptionValue> = [],
+    local_options: Vec<OptionValue> = [],
+    fail_list: bool = false,
+    playerctl_available: bool = true,
+    fail_tmux: bool = false,
+    adapter_record: str = "Playing\tArtist\tTitle",
+    fail_adapter: bool = false,
+}
+
+priv fn utf8_locale() -> str {
+    if std.os.target() is .Linux { "C.UTF-8" } else { "en_US.UTF-8" }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Call {
+    command: str,
+    args: Vec<str>,
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "nowplaying"
+    entry: "nowplaying.main"
+}

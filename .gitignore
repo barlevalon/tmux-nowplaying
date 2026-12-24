@@ -16,3 +16,7 @@
 
 # tmux
 *.log
+
+.blood/
+build/
+dist/

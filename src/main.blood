@@ -1,0 +1,129 @@
+namespace nowplaying
+
+priv fn capture(program: str, args: Vec<str>) -> Option<str>
+needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.stderr = .Null
+    let result = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if (result.status != .Code { code: 0 }) || result.timed_out { return .None }
+    let end = result.stdout.len()
+    while end > 0 && result.stdout.byte(end - 1) == 10 { end -= 1 }
+    .Some(result.stdout[0..end].clone())
+}
+
+priv fn option(name: str, fallback: str) -> str needs { std.sys.Process } {
+    let key = "@nowplaying_$name"
+    if capture("tmux", ["show-option", "-v", key.clone()]) is .Some(value) { return value }
+    capture("tmux", ["show-option", "-gv", key.clone()]) ?? fallback.clone()
+}
+
+priv struct Player {
+    name: str,
+    status: display.Playback,
+}
+
+priv fn linux_track() -> Option<display.Track> needs { std.sys.Process } {
+    let .Some(players) = capture("playerctl", ["-l"]) else { return .None }
+    let selected: Option<Player> = .None
+    for name in players.split("\n") {
+        let .Some(raw_status) = capture("playerctl", ["-p", name.clone(), "status"]) else { continue }
+        let .Some(status) = display.playback(raw_status) else { continue }
+        let preferred = match selected {
+            .None => true,
+            .Some(current) => status == .Playing || (status == .Paused && current.status == .Stopped),
+        }
+        if preferred { selected = .Some(Player { name: name.clone(), status }) }
+        if status == .Playing { break }
+    }
+    let .Some(player) = selected else { return .None }
+    let .Some(record) = capture("playerctl", [
+        "-p", player.name.clone(), "metadata", "--format", "{{status}}\u{1c}{{artist}}\u{1c}{{title}}",
+    ]) else { return .None }
+    display.parse_snapshot(record)
+}
+
+priv fn macos_track() -> Option<display.Track> needs { std.sys.Process } {
+    let binary = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    let directory = std.path.parent(binary) catch {
+        std.NotFound { .. } => { return .None },
+    }
+    let .Some(record) = capture(std.path.join(directory, "nowplaying_mediaremote"), []) else { return .None }
+    display.parse_adapter(record)
+}
+
+priv fn track() -> Option<display.Track> needs { std.sys.Process } {
+    match capture("uname", ["-s"]) ?? "" {
+        "Linux" => linux_track(),
+        "Darwin" => macos_track(),
+        _ => .None,
+    }
+}
+
+priv fn refresh(interval: u64, target: str) needs { std.sys.Process } {
+    let _ = capture("sleep", ["$interval"])
+    let _ = capture("tmux", ["refresh-client", "-t", target.clone(), "-S"])
+}
+
+priv fn schedule(interval: u64, target: str) needs { std.sys.Process } {
+    try {
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        command.args = ["--refresh", "$interval", target.clone()]
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.stdout = .Null
+        options.stderr = .Null
+        options.detached = true
+        let child = std.sys.spawn_io(command, options)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {},
+            .Err(error) => {
+                let std.sys.IoDetachError { child, error: _ } = move error
+                std.sys.IoChild.abort(move child)
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => { return },
+    }
+}
+
+priv fn status(target: str)
+needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(current) = track() else { return }
+    let icon = match current.status {
+        .Playing => option("playing_icon", "♪ "),
+        .Paused => option("paused_icon", ""),
+        .Stopped => option("stopped_icon", ""),
+    }
+    let options = display.DisplayOptions {
+        width: display.integer(option("scrollable_threshold", "50"), 50, 4),
+        scrolling: option("scrolling_enabled", "no") == "yes",
+        icon,
+        padding: option("scroll_padding", "   "),
+    }
+    let speed = display.integer(option("scroll_speed", "1"), 1, 1, 10)
+    let seconds = std.num.max(std.sys.Clock.wall().ns / 1000000000, 0).to_u64()
+    let rendered = display.render(current, options, display.scroll_offset(seconds, speed))
+    std.sys.Stdio.write_out(rendered.bytes) catch { std.sys.IoError { .. } => { return } }
+    if rendered.scrolling && !target.is_empty() && option("auto_interval", "no") == "yes" {
+        let interval = display.integer(option("playing_interval", "1"), 1, 1)
+        schedule(interval, target)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "--refresh" {
+            let interval = display.integer(args[1], 0, 1)
+            if interval != 0 && !args[2].is_empty() { refresh(interval, args[2]) }
+        } else if args.len() <= 1 {
+            status(if args.is_empty() { "" } else { args[0] })
+        }
+        0
+    }
+}

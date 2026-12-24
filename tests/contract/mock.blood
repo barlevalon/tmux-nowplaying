@@ -1,0 +1,103 @@
+namespace contract.mock
+
+priv fn output(text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+    0
+}
+
+priv fn unavailable() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mock command unavailable")
+    1
+}
+
+priv fn tmux(config: contract.Config, args: Vec<str>) -> u8
+needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if config.fail_tmux { return unavailable() }
+    if args.len() == 4 && args[0] == "refresh-client" && args[1] == "-t" && args[3] == "-S" {
+        return 0
+    }
+    if args.len() != 3 || args[0] != "show-option" { return 2 }
+    let options = if args[1].contains("g") { config.global_options } else { config.local_options }
+    for option in options {
+        if option.name == args[2] { return output(option.value)? }
+    }
+    unavailable()
+}
+
+priv fn playerctl(config: contract.Config, args: Vec<str>) -> u8
+needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args == ["-l"] {
+        if config.fail_list { return unavailable() }
+        for player in config.players { output(player.name)? }
+        return 0
+    }
+    if args.len() < 3 || args[0] != "-p" { return 2 }
+    for player in config.players {
+        if player.name != args[1] { continue }
+        if player.fail_status { return unavailable() }
+        if args.len() == 3 && args[2] == "status" { return output(player.status)? }
+        if args.len() == 5 && args[2] == "metadata" && args[3] == "--format" {
+            if player.fail_metadata { return unavailable() }
+            let separator = "\u{1c}"
+            let expected = "{{status}}${separator}{{artist}}${separator}{{title}}"
+            if args[4] != expected { return 2 }
+            let snapshot = player.snapshot ?? "${player.status}${separator}${player.artist}${separator}${player.title}"
+            return output(snapshot)?
+        }
+    }
+    unavailable()
+}
+
+priv fn real_tmux(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Env.var("NOWPLAYING_REAL_TMUX") ?? "")
+    command.args = ["-S", std.sys.Env.var("NOWPLAYING_TMUX_SOCKET") ?? ""]
+    for arg in args { command.args.push(arg.clone()) }
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    match std.sys.Process.run_status(command)?.status {
+        .Code { code } => code,
+        _ => 1,
+    }
+}
+
+priv fn download(config: contract.Config, args: Vec<str>) -> u8
+needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if config.download_source.is_empty() || args.len() < 3 { return unavailable() }
+    let url = args[args.len() - 1]
+    let prefix = "https://github.com/barlevalon/tmux-nowplaying/releases/download/v${config.release_version}/"
+    if !url.starts_with(prefix) || args[args.len() - 3] != "-o" { return unavailable() }
+    let name = url[prefix.len()..url.len()].clone()
+    if name.contains("/") || name.is_empty() { return unavailable() }
+    std.sys.Fs.copy_file("${config.download_source}/$name", args[args.len() - 2])?
+    0
+}
+
+pub fn main() -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let argv = std.os.args()
+    if argv.is_empty() { return 2 }
+    let config_path = std.sys.Env.var("NOWPLAYING_MOCK_CONFIG") ?? ""
+    let calls = std.sys.Env.var("NOWPLAYING_MOCK_CALLS") ?? ""
+    let config = std.json.decode<contract.Config>(std.sys.Fs.read_text(config_path)?)?
+    let args = argv.slice(1, argv.len())
+    let call = contract.Call {
+        command: if argv[0] == "real-tmux" { "tmux" } else { argv[0].clone() },
+        args: args.clone(),
+    }
+    let path = "$calls/${std.sys.Process.pid()}.json"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(call)))?
+    match argv[0] {
+        "uname" => output(if args == ["-m"] { config.architecture } else { config.platform })?,
+        "getconf" => output(config.libc_version)?,
+        "sw_vers" => output(config.macos_version)?,
+        "curl" => download(config, args)?,
+        "sleep" => 0,
+        "tmux" => tmux(config, args)?,
+        "playerctl" => playerctl(config, args)?,
+        "real-tmux" => real_tmux(args)?,
+        "mediaremote" => if config.fail_adapter { unavailable() } else { output(config.adapter_record)? },
+        _ => 2,
+    }
+}
