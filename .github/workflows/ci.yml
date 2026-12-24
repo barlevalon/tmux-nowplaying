@@ -33,5 +33,5 @@ jobs:
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c
       - name: Run tests with system Bash
         run: mise exec -- /bin/bash ./scripts/test.sh
-      - name: Type-check MediaRemote adapter
-        run: swiftc -typecheck scripts/nowplaying_mediaremote.swift
+      - name: Validate Apple-hosted MediaRemote adapter
+        run: /usr/bin/osacompile -o "$RUNNER_TEMP/nowplaying-mediaremote.scpt" scripts/nowplaying_mediaremote.applescript

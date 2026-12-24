@@ -38,7 +38,7 @@ if [[ "$HOST" == macos-arm64 ]]; then
     FILES+=(nowplaying_mediaremote)
     AUDIT_ARGS+=("$ROOT_DIR/build/nowplaying_mediaremote")
     codesign --verify --strict build/nowplaying
-    codesign --verify --strict build/nowplaying_mediaremote
+    codesign --verify --strict -R='anchor apple' /usr/bin/osascript
 fi
 SOURCE_STATE=clean
 if [[ -n "$(git status --porcelain)" ]]; then SOURCE_STATE=dirty; fi

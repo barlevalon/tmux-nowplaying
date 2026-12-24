@@ -307,6 +307,16 @@ priv fn inspect_macho(path: str) -> MachO needs { std.sys.Process } fails { Inva
     }
 }
 
+priv fn applescript_helper(path: str) needs { std.sys.Fs } fails { Invalid } {
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Invalid { reason: "cannot read MediaRemote helper: $path" },
+        std.Malformed { .. } => fail Invalid { reason: "MediaRemote helper must be an AppleScript source file" },
+    }
+    if !source.starts_with("#!/usr/bin/osascript\n") || source.trim() == "#!/usr/bin/osascript" {
+        fail Invalid { reason: "MediaRemote helper must use the Apple-provided /usr/bin/osascript host" }
+    }
+}
+
 priv fn macho_report(label: str, artifact: MachO) -> str {
     "$label deployment minimum: macOS ${artifact.minimum}\n$label dylibs: ${std.text.join(artifact.libraries, ", ")}\n"
 }
@@ -316,16 +326,16 @@ priv fn operand(value: str) -> str {
 }
 
 priv fn audit(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Invalid } {
-    if args.len() < 2 || args.len() > 3 { fail Invalid { reason: "usage: release_audit BINARY IR_DIRECTORY [HELPER_BINARY]" } }
+    if args.len() < 2 || args.len() > 3 { fail Invalid { reason: "usage: release_audit BINARY IR_DIRECTORY [HELPER_SCRIPT]" } }
     let native = host(capture("uname", ["-sm"])?)?
     let binary = operand(args[0])
     if native == .MacArm64 {
-        if args.len() != 3 { fail Invalid { reason: "Darwin audit requires HELPER_BINARY" } }
+        if args.len() != 3 { fail Invalid { reason: "Darwin audit requires HELPER_SCRIPT" } }
         let executable = inspect_macho(binary)?
-        let helper = inspect_macho(operand(args[2]))?
-        return "Native platform: Darwin arm64\nCPU baseline: Apple Silicon\n${macho_report("Executable", executable)}${macho_report("Helper", helper)}"
+        applescript_helper(operand(args[2]))?
+        return "Native platform: Darwin arm64\nCPU baseline: Apple Silicon\n${macho_report("Executable", executable)}Helper host: /usr/bin/osascript (Apple-provided)\nHelper runtime: AppleScript with Foundation and MediaRemote; no runtime compiler\n"
     }
-    if args.len() != 2 { fail Invalid { reason: "Linux audit does not accept HELPER_BINARY" } }
+    if args.len() != 2 { fail Invalid { reason: "Linux audit does not accept HELPER_SCRIPT" } }
     elf_header(capture("readelf", ["-h", "-W", binary.clone()])?, native)?
     let imports = glibc(capture("readelf", ["--version-info", "-W", binary.clone()])?)?
     let libraries = elf_libraries(capture("readelf", ["-d", "-W", binary])?)?

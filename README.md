@@ -25,14 +25,19 @@ Prebuilt archives have these CPU and OS requirements:
 | `macos-arm64` | Apple Silicon | macOS 15+ deployment target |
 
 No Blood, Clang, or Swift compiler is needed at runtime. The macOS archive
-includes the compiled MediaRemote helper and uses OS-provided libraries.
+includes a read-only AppleScript adapter hosted by Apple's `/usr/bin/osascript`.
+Xcode, command line tools, and Spotify Automation permission are not required.
 Each archive includes `RUNTIME.txt` with its source commit, compiler versions,
 CPU audit, and library requirements.
 
 The Linux requirement includes `GLIBC_ABI_DT_RELR`, even when the highest numeric
 symbol version is `GLIBC_2.34`. Ubuntu 22.04's glibc 2.35 is too old. Musl is not supported.
-MediaRemote is a private framework. Its behavior can change between macOS versions;
-a deployment target does not prove live playback on every later version.
+MediaRemote is a private framework. Since macOS 15.4, a standalone compiled
+helper can return no metadata even while music is playing. The adapter uses
+Apple's signed interpreter to read MediaRemote directly, not Apple Events to Spotify.
+See the [MediaRemote identity restriction](https://github.com/ungive/mediaremote-adapter#why-this-works).
+Private APIs can change between macOS versions. A deployment target does not prove
+live playback on every later version.
 
 Version 2 drops macOS 10.15 through 14 and Intel Mac support.
 Use `v1.1.1` for the previous Bash implementation.
@@ -106,14 +111,13 @@ To install downloaded release or CI artifacts without network access:
 ```
 
 The directory must contain the matching archive and `SHA256SUMS.txt`.
-Checksums detect corruption, not a compromised publisher. macOS binaries are
-ad-hoc signed, not Developer ID signed or notarized. The installer does not
+Checksums detect corruption, not a compromised publisher. The macOS Blood executable
+is ad-hoc signed, not Developer ID signed or notarized. Its adapter is an AppleScript file. The installer does not
 change Gatekeeper or privacy permissions.
 
 ### Build from source
 
-Source builds remain available. Install Blood 0.0.19, Clang 16+, and Swift on macOS,
-then run:
+Source builds remain available. Install Blood 0.0.19 and Clang 16+, then run:
 
 ```bash
 mise trust
@@ -248,15 +252,20 @@ mise run package
 The recipe audits the executable and emitted IR, packages the binaries and licenses,
 installs the archive in a temporary plugin directory, and reruns the executable contracts.
 `tools/release/` checks ELF glibc imports and CPU targets, or Mach-O deployment targets
-and system-library dependencies. The Linux glibc ceiling is 2.36.
+and system-library dependencies. The macOS adapter audit rejects a compiled helper
+or a non-Apple interpreter path. The Linux glibc ceiling is 2.36.
 
 Pull requests run the same recipe natively on Linux x86-64, Linux arm64, and macOS arm64.
 CI uploads three archives and `SHA256SUMS.txt` without publishing a release.
 A pushed `vX.Y.Z` tag must match `VERSION`; publication waits for every native package check.
 Do not merge a binary-dependent version until its approved release assets exist.
 
-Native CI does not prove live MediaRemote playback. Verify the actual archive against
-a real player and record the tested macOS version separately.
+Native CI does not prove live MediaRemote playback. On macOS 27.2.1, read-only
+SSH and isolated-tmux comparisons reproduced empty output from the old compiled
+helper while Apple's Swift returned the playing track. The AppleScript replacement
+returned the same metadata as that control. This does not verify paused or stopped
+transitions, or live playback on other macOS versions. Never change playback,
+volume, or mute during a read-only verification.
 
 ## License
 

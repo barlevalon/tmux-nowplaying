@@ -1,0 +1,17 @@
+namespace release_audit
+
+test "macOS adapter sanitizes delimiters and missing metadata through the Apple host" {
+    if std.os.target() != .MacOs { return }
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("../../scripts/nowplaying_mediaremote.applescript")?
+        let body = source.replace("#!/usr/bin/osascript\n", "").replace("use framework \"Foundation\"\n", "")
+        let command = std.sys.command("/usr/bin/osascript")
+        command.args = ["-e", "use framework \"Foundation\"\nscript adapter\n${body}\nend script\nreturn adapter's cleanMetadata(\"Artist\" & tab & \"Title\" & return & \"Next\" & linefeed & \"Last 音楽\") & \"|\" & adapter's cleanMetadata(missing value) & \"|\" & adapter's cleanMetadata(\"\")\n"]
+        command.timeout_ns = 5000000000
+        let result = std.sys.Process.run_status(command)?
+        assert result.status == .Code { code: 0 }
+        assert !result.timed_out
+        assert result.stderr == ""
+        assert result.stdout == "Artist Title Next Last 音楽||\n"
+    }
+}

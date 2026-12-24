@@ -452,6 +452,17 @@ test "Darwin rejects malformed adapter records quietly" {
     }
 }
 
+test "Darwin preserves a single metadata field and hides empty metadata" {
+    provide { std.sys.Host } {
+        for row in [("Playing\t\t", ""), ("Playing\tArtist\t", "♪ Artist\n"), ("Paused\t\tTitle", "Title\n")] {
+            let config = sample()
+            config.platform = "Darwin"
+            config.adapter_record = row.0.clone()
+            assert_display(config, row.1)?
+        }
+    }
+}
+
 test "Darwin adapter process failure stays quiet" {
     provide { std.sys.Host } {
         let config = sample()

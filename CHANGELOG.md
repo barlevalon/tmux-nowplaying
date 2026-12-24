@@ -10,9 +10,13 @@
 
 ### Changed
 - Replaced the Bash runtime with a Blood 0.0.19 executable. Source builds remain available.
-- macOS builds compile the MediaRemote helper. Binary installations need no Blood, Clang, or Swift compiler.
+- macOS reads MediaRemote through Apple's `/usr/bin/osascript` with a bundled AppleScript adapter. No Xcode, command line tools, or Spotify Automation permission is needed at runtime.
 - Linux archives target baseline x86-64 or Armv8-A and require glibc 2.36 or newer.
 - Numeric options use decimal notation, including leading zeros. Invalid and overflowing values use defaults.
+
+### Fixed
+- Replaced the standalone compiled macOS helper, which silently returned no metadata under the macOS 15.4+ process-identity restriction. Read-only playback was verified on macOS 27.2.1 against Apple's Swift control.
+- Artifact checks reject a compiled MediaRemote helper or a non-Apple interpreter path.
 
 ### Breaking
 - macOS binaries require Apple Silicon and a macOS 15 deployment target. macOS 10.15 through 14 and Intel Macs are no longer supported.

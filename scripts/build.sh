@@ -7,6 +7,6 @@ cd "$ROOT_DIR"
 mkdir -p build
 BLOOD_CPU=generic blood build -o build/nowplaying
 if [[ "$(uname -s)" == Darwin ]]; then
-    swiftc -O -target arm64-apple-macosx15.0 \
-        scripts/nowplaying_mediaremote.swift -o build/nowplaying_mediaremote
+    cp scripts/nowplaying_mediaremote.applescript build/nowplaying_mediaremote
+    chmod 755 build/nowplaying_mediaremote
 fi

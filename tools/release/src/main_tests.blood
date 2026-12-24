@@ -26,6 +26,51 @@ priv fn mach_lib(path: str) -> str {
     "program:\n\t$path (compatibility version 1.0.0, current version 123.0.0)\n"
 }
 
+priv layer MacTools: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        let stdout = if cmd.program != "env" { "" }
+        else if cmd.args == ["LC_ALL=C", "uname", "-sm"] { "Darwin arm64\n" }
+        else if cmd.args.len() == 4 && cmd.args[0] == "LC_ALL=C" && cmd.args[1] == "otool" {
+            match cmd.args[2] {
+                "-hv" => mach_header(),
+                "-l" => mach_load(),
+                "-L" => mach_lib("/usr/lib/libSystem.B.dylib"),
+                _ => "",
+            }
+        } else { "" }
+        std.sys.Output { status: .Code { code: if stdout.is_empty() { 1 } else { 0 } }, stdout, stderr: "" }
+    }
+    ..
+}
+
+test "Darwin audit rejects a compiled MediaRemote helper despite valid Mach-O evidence" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MacTools } {
+            std.sys.Fs.write("/nowplaying_mediaremote", [207, 250, 237, 254, 12, 0, 0, 1])?
+            assert (try audit(["/nowplaying", "/ir", "/nowplaying_mediaremote"])).is_err()
+        }
+    }
+}
+
+test "Darwin audit requires an Apple-hosted script and reports only the executable deployment" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MacTools } {
+            let path = "/nowplaying_mediaremote"
+            for source in ["", "#!/usr/bin/osascript\n", "#!/usr/bin/osascript\n \n", "#!/usr/bin/swift\nprint(\"\")", "#!/usr/bin/env osascript\nreturn \"\"", "#!/bin/sh\nexit 0", "#!/custom/osascript\nreturn \"\"", "#!/usr/bin/osascript -l JavaScript\n''", "#!/usr/bin/osascript\r\nreturn \"\""] {
+                std.sys.write_text(path, source)?
+                assert (try audit(["/nowplaying", "/ir", path.clone()])).is_err()
+            }
+            std.sys.write_text(path, "#!/usr/bin/osascript\nreturn \"\"\n")?
+            let report = audit(["/nowplaying", "/ir", path.clone()])?
+            assert report.contains("Executable deployment minimum: macOS 15.0\n")
+            assert report.contains("Helper host: /usr/bin/osascript (Apple-provided)\n")
+            assert report.contains("no runtime compiler\n")
+            assert !report.contains("Helper deployment")
+            assert !report.contains("Helper dylibs")
+        }
+    }
+}
+
 test "native host selection rejects unsupported platforms" {
     assert host("Linux x86_64\n")? == .LinuxX64
     assert host("Linux aarch64")? == .LinuxArm64
