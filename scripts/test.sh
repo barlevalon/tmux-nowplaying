@@ -11,3 +11,9 @@ mise exec -- blood check
 mise exec -- blood lint
 mise exec -- /bin/bash ./scripts/build.sh
 /bin/bash ./scripts/contract.sh
+(
+    cd tools/release
+    mise exec -- blood test --engine native
+    mise exec -- blood check
+    mise exec -- blood lint
+)

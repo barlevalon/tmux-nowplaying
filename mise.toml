@@ -8,3 +8,7 @@ run = "./scripts/build.sh"
 [tasks.test]
 description = "Run unit, contract, and tmux integration tests"
 run = "./scripts/test.sh"
+
+[tasks.package]
+description = "Build, audit, install, and test the native release archive"
+run = "./scripts/package.sh"

@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.0.0] - Unreleased
+
+### Added
+- Native Linux x86-64, Linux arm64, and macOS arm64 release archives with SHA-256 checksums.
+- Explicit version-pinned installer with offline archive support and checksum verification.
+- Native Blood installer and artifact-audit tests, plus installed-archive tmux contracts.
+- PR packaging checks and a version-tag release workflow. PR checks cannot publish releases.
+
+### Changed
+- Replaced the Bash runtime with a Blood 0.0.19 executable. Source builds remain available.
+- macOS builds compile the MediaRemote helper. Binary installations need no Blood, Clang, or Swift compiler.
+- Linux archives target baseline x86-64 or Armv8-A and require glibc 2.36 or newer.
+- Numeric options use decimal notation, including leading zeros. Invalid and overflowing values use defaults.
+
+### Breaking
+- macOS binaries require Apple Silicon and a macOS 15 deployment target. macOS 10.15 through 14 and Intel Macs are no longer supported.
+- Install the binary explicitly after cloning or updating the plugin. The status command never downloads or builds it.
+- Blood is pre-alpha. MediaRemote remains a private framework, and playback behavior needs verification on each macOS version.
+
 ## [1.1.1] - 2026-08-22
 ### Added
 - Linux and macOS CI coverage for shell tests, static checks, and Swift type-checking.

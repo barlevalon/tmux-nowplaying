@@ -20,6 +20,11 @@ pub struct OptionValue {
 @derive(std.Json)
 pub struct Config {
     platform: str = "Linux",
+    architecture: str = "x86_64",
+    libc_version: str = "glibc 2.36",
+    macos_version: str = "15.0",
+    download_source: str = "",
+    release_version: str = "",
     players: Vec<Player> = [],
     global_options: Vec<OptionValue> = [],
     local_options: Vec<OptionValue> = [],

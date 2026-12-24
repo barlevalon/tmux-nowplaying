@@ -2,8 +2,8 @@
 
 Show the currently playing track in your tmux status bar.
 
-This branch replaces the Bash runtime with a native Blood executable.
-Blood is pre-alpha. Build the executable before loading the plugin.
+The status command is a native executable built with Blood 0.0.19.
+Blood is pre-alpha. Install a prebuilt binary before loading the plugin.
 
 - macOS: reads the system Now Playing state through MediaRemote.
 - Linux: reads MPRIS players through `playerctl`.
@@ -13,13 +13,29 @@ Blood is pre-alpha. Build the executable before loading the plugin.
 ## Requirements
 
 - tmux 2.9+
-- Linux with `playerctl`, or macOS 15+ on Apple Silicon
-- Blood 0.0.19 and Clang 16+ to build. macOS builds also need Swift.
-- No compiler is needed at runtime.
+- Linux with a D-Bus session and `playerctl`, or macOS with MediaRemote
+- Bash, tar, gzip, awk, and a SHA-256 tool for installation. Network installation also needs curl.
 
-The Blood toolchain supports Linux x86-64-v3, Linux arm64, and macOS arm64.
-Intel macOS is a cross-compilation target, not a supported compiler host.
-This branch drops the previous macOS 10.15 minimum.
+Prebuilt archives have these CPU and OS requirements:
+
+| Archive platform | CPU baseline | OS or ABI requirement |
+| --- | --- | --- |
+| `linux-x86_64` | Baseline x86-64. AVX2 is not required. | glibc 2.36+ |
+| `linux-arm64` | Armv8-A. Dot product and LSE are not required. | glibc 2.36+ |
+| `macos-arm64` | Apple Silicon | macOS 15+ deployment target |
+
+No Blood, Clang, or Swift compiler is needed at runtime. The macOS archive
+includes the compiled MediaRemote helper and uses OS-provided libraries.
+Each archive includes `RUNTIME.txt` with its source commit, compiler versions,
+CPU audit, and library requirements.
+
+The Linux requirement includes `GLIBC_ABI_DT_RELR`, even when the highest numeric
+symbol version is `GLIBC_2.34`. Ubuntu 22.04's glibc 2.35 is too old. Musl is not supported.
+MediaRemote is a private framework. Its behavior can change between macOS versions;
+a deployment target does not prove live playback on every later version.
+
+Version 2 drops macOS 10.15 through 14 and Intel Mac support.
+Use `v1.1.1` for the previous Bash implementation.
 
 Install `playerctl` on Linux:
 
@@ -41,30 +57,27 @@ sudo dnf install playerctl
 Add to `~/.tmux.conf`:
 
 ```tmux
-set -g @plugin 'barlevalon/tmux-nowplaying#rewrite/blood'
+set -g @plugin 'barlevalon/tmux-nowplaying#v2.0.0'
 ```
 
-Press `prefix + I`, then build the executable:
+Press `prefix + I`, then install the pinned binary:
 
 ```bash
 cd ~/.tmux/plugins/tmux-nowplaying
-mise trust
-mise install
-mise run build
+./scripts/install.sh
 ```
 
-Reload your tmux configuration after the build. Rebuild after each plugin update.
-The plugin never downloads or compiles code at runtime.
-The `v1.1.1` tag still contains the previous Bash implementation.
+Use your TPM plugin directory if it differs from `~/.tmux/plugins`.
+Reload tmux after installation. Run the installer again after changing the pinned plugin version.
+TPM clones the plugin; it does not download a binary automatically.
+The status command never downloads or compiles code.
 
 ### Manual
 
 ```bash
-git clone --branch rewrite/blood https://github.com/barlevalon/tmux-nowplaying ~/.tmux/plugins/tmux-nowplaying
+git clone --branch v2.0.0 https://github.com/barlevalon/tmux-nowplaying ~/.tmux/plugins/tmux-nowplaying
 cd ~/.tmux/plugins/tmux-nowplaying
-mise trust
-mise install
-mise run build
+./scripts/install.sh
 ```
 
 Add to `~/.tmux.conf`:
@@ -78,6 +91,39 @@ Reload tmux:
 ```bash
 tmux source-file ~/.tmux.conf
 ```
+
+### Installer behavior
+
+`./scripts/install.sh` reads the pinned version from `VERSION`, selects the native
+archive, and verifies its entry in `SHA256SUMS.txt`. It stages the complete payload
+before replacing files under `build/`. Failed downloads, checksum checks, and extraction
+leave the existing binaries unchanged. Each file replacement is atomic.
+
+To install downloaded release or CI artifacts without network access:
+
+```bash
+./scripts/install.sh --archive-dir /path/to/artifacts
+```
+
+The directory must contain the matching archive and `SHA256SUMS.txt`.
+Checksums detect corruption, not a compromised publisher. macOS binaries are
+ad-hoc signed, not Developer ID signed or notarized. The installer does not
+change Gatekeeper or privacy permissions.
+
+### Build from source
+
+Source builds remain available. Install Blood 0.0.19, Clang 16+, and Swift on macOS,
+then run:
+
+```bash
+mise trust
+mise install
+mise run build
+```
+
+The Blood compiler needs x86-64-v3 on Linux x86-64. That requirement applies to the
+compiler, not the prebuilt plugin binary. Builds use `BLOOD_CPU=generic`.
+Source-built binaries use the build host's system libraries.
 
 ## Use
 
@@ -150,8 +196,9 @@ Test the plugin directly:
 ~/.tmux/plugins/tmux-nowplaying/scripts/nowplaying.sh
 ```
 
-If the executable is missing or out of date, run `mise run build` in the plugin directory.
-The status command does not build a missing executable.
+If the executable is missing or out of date, run `./scripts/install.sh` in the plugin directory.
+Use `mise run build` only for an explicit source build. The status command stays quiet
+when the executable is missing and does not repair the installation.
 
 Linux checks:
 
@@ -187,11 +234,31 @@ mise run test
 ```
 
 Development checks require ShellCheck and the system `script` command as well as tmux.
-The tests include native Blood unit tests, executable contract tests with isolated
-command fixtures, and an isolated tmux server. Contract assertions and fixtures
-use Blood. Python is not required. ShellCheck checks the remaining shell entrypoints.
-The macOS build compiles the Swift adapter. Live MediaRemote playback needs a separate test on a Mac.
+The tests include native Blood unit tests, installer and runtime contracts,
+an attached client on an isolated tmux server, and artifact-audit tests.
+Assertions and command fixtures use Blood. Python is not required.
+ShellCheck checks the shell entrypoints.
+
+Build and verify the native archive:
+
+```bash
+mise run package
+```
+
+The recipe audits the executable and emitted IR, packages the binaries and licenses,
+installs the archive in a temporary plugin directory, and reruns the executable contracts.
+`tools/release/` checks ELF glibc imports and CPU targets, or Mach-O deployment targets
+and system-library dependencies. The Linux glibc ceiling is 2.36.
+
+Pull requests run the same recipe natively on Linux x86-64, Linux arm64, and macOS arm64.
+CI uploads three archives and `SHA256SUMS.txt` without publishing a release.
+A pushed `vX.Y.Z` tag must match `VERSION`; publication waits for every native package check.
+Do not merge a binary-dependent version until its approved release assets exist.
+
+Native CI does not prove live MediaRemote playback. Verify the actual archive against
+a real player and record the tested macOS version separately.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Archives also include the Blood standard-library
+and Unicode notices from [licenses/blood](licenses/blood).

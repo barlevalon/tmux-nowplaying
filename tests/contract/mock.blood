@@ -61,6 +61,18 @@ needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     }
 }
 
+priv fn download(config: contract.Config, args: Vec<str>) -> u8
+needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if config.download_source.is_empty() || args.len() < 3 { return unavailable() }
+    let url = args[args.len() - 1]
+    let prefix = "https://github.com/barlevalon/tmux-nowplaying/releases/download/v${config.release_version}/"
+    if !url.starts_with(prefix) || args[args.len() - 3] != "-o" { return unavailable() }
+    let name = url[prefix.len()..url.len()].clone()
+    if name.contains("/") || name.is_empty() { return unavailable() }
+    std.sys.Fs.copy_file("${config.download_source}/$name", args[args.len() - 2])?
+    0
+}
+
 pub fn main() -> u8
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -77,7 +89,10 @@ fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = "$calls/${std.sys.Process.pid()}.json"
     std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(call)))?
     match argv[0] {
-        "uname" => output(config.platform)?,
+        "uname" => output(if args == ["-m"] { config.architecture } else { config.platform })?,
+        "getconf" => output(config.libc_version)?,
+        "sw_vers" => output(config.macos_version)?,
+        "curl" => download(config, args)?,
         "sleep" => 0,
         "tmux" => tmux(config, args)?,
         "playerctl" => playerctl(config, args)?,

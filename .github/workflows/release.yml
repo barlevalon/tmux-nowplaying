@@ -1,0 +1,104 @@
+name: Release binaries
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x86_64
+            runner: ubuntu-24.04
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+          - host: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes clang-18 shellcheck tmux
+          echo 'BLOOD_CC=clang-18' >> "$GITHUB_ENV"
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: brew install shellcheck tmux
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c
+      - name: Build, inspect, install, and test the native archive
+        run: mise exec -- /bin/bash ./scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.host }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  assemble:
+    name: Collect release archives
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Verify the native checksums and create SHA256SUMS.txt
+        run: |
+          VERSION="$(< VERSION)"
+          cd dist
+          for host in linux-x86_64 linux-arm64 macos-arm64; do
+            sha256sum -c "tmux-nowplaying-v$VERSION-$host.tar.gz.sha256"
+          done
+          sort -k 2 ./*.sha256 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tmux-nowplaying-binaries
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish version tag
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tmux-nowplaying-binaries
+          path: dist
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" == "v$(< VERSION)" ]]
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "tmux-nowplaying $GITHUB_REF_NAME" --generate-notes \
+            dist/*.tar.gz dist/SHA256SUMS.txt
