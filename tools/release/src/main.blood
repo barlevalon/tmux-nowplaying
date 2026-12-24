@@ -1,0 +1,353 @@
+namespace release_audit
+
+priv struct Invalid {
+    reason: str,
+}
+
+@derive(std.Eq, Copy)
+priv enum Host {
+    LinuxX64,
+    LinuxArm64,
+    MacArm64,
+}
+
+priv fn host(text: str) -> Host fails { Invalid } {
+    match text.trim() {
+        "Linux x86_64" => .LinuxX64,
+        "Linux aarch64" => .LinuxArm64,
+        "Darwin arm64" => .MacArm64,
+        _ => fail Invalid { reason: "unsupported native host: ${text.trim()}" },
+    }
+}
+
+priv fn words(text: str) -> Vec<str> {
+    text.replace("\t", " ").split(" ").filter { word => !word.is_empty() }
+}
+
+priv fn field(text: str, key: str) -> str fails { Invalid } {
+    let result: Option<str> = .None
+    for line in text.lines() {
+        let line = line.trim()
+        if !line.starts_with(key) { continue }
+        if result.is_some() { fail Invalid { reason: "duplicate $key evidence" } }
+        result = .Some(line[key.len()..line.len()].trim())
+    }
+    let .Some(value) = result else { fail Invalid { reason: "missing $key evidence" } }
+    if value.is_empty() { fail Invalid { reason: "empty $key evidence" } }
+    value
+}
+
+@derive(std.Eq, Copy)
+priv struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64 = 0,
+}
+
+priv fn version(text: str) -> Version fails { Invalid } {
+    let parts = text.split(".")
+    if parts.len() < 2 || parts.len() > 3 { fail Invalid { reason: "invalid version: $text" } }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() { fail Invalid { reason: "invalid version: $text" } }
+        for byte in std.bytes.of_str(part) {
+            if byte < 48 || byte > 57 { fail Invalid { reason: "invalid version: $text" } }
+        }
+        let number = std.num.parse_u64(part) catch {
+            std.Malformed { .. } => fail Invalid { reason: "invalid version: $text" },
+            std.Overflow { .. } => fail Invalid { reason: "version overflow: $text" },
+        }
+        numbers.push(number)
+    }
+    Version { major: numbers[0], minor: numbers[1], patch: if numbers.len() == 3 { numbers[2] } else { 0 } }
+}
+
+priv fn newer(a: Version, b: Version) -> bool {
+    a.major > b.major || (a.major == b.major && (a.minor > b.minor || (a.minor == b.minor && a.patch > b.patch)))
+}
+
+priv fn version_text(value: Version) -> str {
+    if value.patch == 0 { "${value.major}.${value.minor}" } else { "${value.major}.${value.minor}.${value.patch}" }
+}
+
+priv struct Glibc {
+    tags: Vec<str>,
+    numeric: Version,
+    effective: Version,
+}
+
+priv fn glibc(text: str) -> Glibc fails { Invalid } {
+    if !text.contains("Version needs section ") { fail Invalid { reason: "missing ELF version needs section" } }
+    let tags: Vec<str> = []
+    let numeric = Version { major: 0, minor: 0 }
+    let relr = false
+    for line in text.lines() {
+        let tokens = words(line)
+        for i in 0..tokens.len() {
+            if tokens[i] != "Name:" { continue }
+            if i + 1 >= tokens.len() { fail Invalid { reason: "missing imported GLIBC tag" } }
+            let tag = tokens[i + 1]
+            if tag == "GLIBC_ABI_DT_RELR" {
+                relr = true
+            } else {
+                if !tag.starts_with("GLIBC_") { fail Invalid { reason: "unexpected imported version: $tag" } }
+                let value = version(tag[6..tag.len()])?
+                if newer(value, numeric) { numeric = value }
+            }
+            if !tags.contains(tag) { tags.push(tag.clone()) }
+        }
+    }
+    if numeric.major == 0 { fail Invalid { reason: "missing numeric GLIBC imports" } }
+    tags.sort()
+    let relr_floor = Version { major: 2, minor: 36 }
+    let effective = if relr && newer(relr_floor, numeric) { relr_floor } else { numeric }
+    if newer(effective, relr_floor) { fail Invalid { reason: "glibc floor ${version_text(effective)} exceeds 2.36" } }
+    Glibc { tags, numeric, effective }
+}
+
+priv fn elf_header(text: str, native: Host) fails { Invalid } {
+    let expected = match native {
+        .LinuxX64 => "Advanced Micro Devices X86-64",
+        .LinuxArm64 => "AArch64",
+        .MacArm64 => fail Invalid { reason: "ELF is not supported on Darwin" },
+    }
+    if !text.contains("ELF Header:") || field(text, "Class:")? != "ELF64"
+        || field(text, "Data:")? != "2's complement, little endian"
+        || field(text, "Machine:")? != expected {
+        fail Invalid { reason: "expected native ELF64 $expected executable" }
+    }
+    let kind = words(field(text, "Type:")?)
+    if kind[0] != "DYN" && kind[0] != "EXEC" { fail Invalid { reason: "ELF is not an executable" } }
+}
+
+priv fn elf_libraries(text: str) -> Vec<str> fails { Invalid } {
+    let libraries: Vec<str> = []
+    for line in text.lines() {
+        if !line.contains("(NEEDED)") { continue }
+        let parts = line.split("Shared library: [")
+        if parts.len() != 2 || !parts[1].trim().ends_with("]") {
+            fail Invalid { reason: "malformed ELF NEEDED entry: $line" }
+        }
+        let tail = parts[1].trim()
+        let name = tail[0..tail.len() - 1].clone()
+        if name != "libc.so.6" { fail Invalid { reason: "unexpected ELF dependency: $name" } }
+        libraries.push(name)
+    }
+    if libraries.is_empty() { fail Invalid { reason: "missing ELF NEEDED libraries" } }
+    libraries
+}
+
+priv fn attributes(line: str, name: str) -> Vec<str> fails { Invalid } {
+    let result: Vec<str> = []
+    let key = "\"$name\""
+    let parts = line.split(key)
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if !part.starts_with("=\"") { fail Invalid { reason: "malformed IR $name attribute" } }
+        let end = part.find_from("\"", 2) catch {
+            std.NotFound { .. } => fail Invalid { reason: "unterminated IR $name attribute" },
+        }
+        result.push(part[2..end].clone())
+    }
+    result
+}
+
+priv fn features(text: str, native: Host) fails { Invalid } {
+    if text.is_empty() { return }
+    for feature in text.split(",") {
+        if feature.len() < 2 || (!feature.starts_with("+") && !feature.starts_with("-")) {
+            fail Invalid { reason: "malformed IR target feature: $feature" }
+        }
+        for byte in std.bytes.of_str(feature[1..feature.len()]) {
+            if !(byte >= 97 && byte <= 122) && !(byte >= 48 && byte <= 57) && byte != 45 && byte != 46 {
+                fail Invalid { reason: "malformed IR target feature: $feature" }
+            }
+        }
+        if feature.starts_with("-") { continue }
+        if native == .LinuxArm64 && (feature == "+neon" || feature == "+fp-armv8" || feature == "+v8a") { continue }
+        fail Invalid { reason: "nonbaseline IR target feature: $feature" }
+    }
+}
+
+priv fn ir_module(text: str, native: Host) -> u64 fails { Invalid } {
+    let expected_cpu = if native == .LinuxX64 { "x86-64" } else { "generic" }
+    let count: u64 = 0
+    let definitions = false
+    let globals = false
+    for line in text.lines() {
+        let line = line.trim()
+        if line.starts_with("target triple ") {
+            let triple = field(line, "target triple = ")?
+            let prefix = if native == .LinuxX64 { "\"x86_64-" } else { "\"aarch64-" }
+            if !triple.starts_with(prefix) || !triple.ends_with("-linux-gnu\"") {
+                fail Invalid { reason: "IR target triple does not match native Linux host: $triple" }
+            }
+        }
+        if line.starts_with("@") { globals = true }
+        if line.starts_with("define ") { definitions = true }
+        if !line.starts_with("attributes #") && !line.starts_with("define ") { continue }
+        for cpu in attributes(line, "target-cpu")? {
+            if cpu != expected_cpu { fail Invalid { reason: "nonbaseline IR target-cpu: $cpu (expected $expected_cpu)" } }
+            count += 1
+        }
+        for value in attributes(line, "target-features")? { features(value, native)? }
+    }
+    if count == 0 && (definitions || !globals) { fail Invalid { reason: "IR module lacks target-cpu evidence or data-only globals" } }
+    count
+}
+
+priv struct MachO {
+    minimum: str,
+    libraries: Vec<str>,
+}
+
+priv fn macho_header(text: str) fails { Invalid } {
+    let count: u64 = 0
+    for line in text.lines() {
+        let tokens = words(line)
+        if tokens.is_empty() || tokens[0] != "MH_MAGIC_64" { continue }
+        if tokens.len() < 5 || tokens[1] != "ARM64" || tokens[4] != "EXECUTE" {
+            fail Invalid { reason: "expected native arm64 Mach-O executable" }
+        }
+        count += 1
+    }
+    if count != 1 { fail Invalid { reason: "missing or ambiguous arm64 Mach-O header" } }
+}
+
+priv fn deployment(text: str) -> str fails { Invalid } {
+    let minimum: Option<str> = .None
+    for block in text.split("Load command ") {
+        if !block.contains("LC_BUILD_VERSION") && !block.contains("LC_VERSION_MIN_MACOSX") { continue }
+        if minimum.is_some() { fail Invalid { reason: "ambiguous Mach-O deployment commands" } }
+        let command = field(block, "cmd ")?
+        let value = match command {
+            "LC_BUILD_VERSION" => {
+                let platform = field(block, "platform ")?
+                if platform != "1" && platform != "macos" { fail Invalid { reason: "Mach-O platform is not macOS: $platform" } }
+                field(block, "minos ")?
+            },
+            "LC_VERSION_MIN_MACOSX" => field(block, "version ")?,
+            _ => fail Invalid { reason: "unexpected Mach-O deployment command: $command" },
+        }
+        if value != "15.0" && value != "15.0.0" { fail Invalid { reason: "expected macOS deployment minimum 15.0, found $value" } }
+        minimum = .Some(value)
+    }
+    let .Some(value) = minimum else { fail Invalid { reason: "missing Mach-O deployment minimum" } }
+    value
+}
+
+priv fn macho_libraries(text: str) -> Vec<str> fails { Invalid } {
+    let libraries: Vec<str> = []
+    let lines = text.trim().lines()
+    if lines.is_empty() || !lines[0].ends_with(":") { fail Invalid { reason: "missing otool library header" } }
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        let parts = line.split(" (compatibility version ")
+        if parts.len() != 2 || !parts[1].ends_with(")") || !parts[1].contains(", current version ") {
+            fail Invalid { reason: "malformed Mach-O dependency: $line" }
+        }
+        let path = parts[0]
+        if (!path.starts_with("/usr/lib/") && !path.starts_with("/System/Library/"))
+            || path.split("/").contains("..") {
+            fail Invalid { reason: "external Mach-O dependency: $path" }
+        }
+        libraries.push(path.clone())
+    }
+    if libraries.is_empty() { fail Invalid { reason: "missing Mach-O dependencies" } }
+    libraries
+}
+
+priv fn capture(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Invalid } {
+    let command = std.sys.command("env")
+    command.args = ["LC_ALL=C", program.clone()]
+    for arg in args { command.args.push(arg.clone()) }
+    command.timeout_ns = 30000000000
+    let result = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { .. } => fail Invalid { reason: "cannot run $program" },
+    }
+    if (result.status != .Code { code: 0 }) || result.timed_out {
+        fail Invalid { reason: "$program failed: ${result.stderr.trim()}" }
+    }
+    result.stdout
+}
+
+priv fn audit_ir(directory: str, native: Host) -> str needs { std.sys.Fs } fails { Invalid } {
+    let entries = std.sys.Fs.list(directory) catch {
+        std.sys.IoError { .. } => fail Invalid { reason: "cannot list IR directory: $directory" },
+    }
+    let modules: u64 = 0
+    let evidence: u64 = 0
+    let data_only: u64 = 0
+    for entry in entries {
+        if !entry.name.ends_with(".ll") { continue }
+        let path = std.path.join(directory, entry.name)
+        if entry.kind != .File { fail Invalid { reason: "IR module is not a regular file: $path" } }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail Invalid { reason: "cannot read IR module: $path" },
+            std.Malformed { .. } => fail Invalid { reason: "IR module is not UTF-8: $path" },
+        }
+        let count = ir_module(text, native) catch {
+            Invalid { reason } => fail Invalid { reason: "$path: $reason" },
+        }
+        modules += 1
+        evidence += count
+        if count == 0 { data_only += 1 }
+    }
+    if modules == 0 || evidence == 0 { fail Invalid { reason: "IR directory lacks target-cpu evidence: $directory" } }
+    let baseline = if native == .LinuxX64 { "x86-64" } else { "Armv8-A (generic; no post-baseline extensions)" }
+    let compiler = if native == .LinuxX64 { "Blood compiler CPU requirement: x86-64-v3 (build tool only)\n" } else { "" }
+    "CPU baseline: $baseline\n${compiler}IR modules inspected: $modules ($data_only data-only); target-cpu attributes: $evidence\n"
+}
+
+priv fn inspect_macho(path: str) -> MachO needs { std.sys.Process } fails { Invalid } {
+    macho_header(capture("otool", ["-hv", path.clone()])?)?
+    MachO {
+        minimum: deployment(capture("otool", ["-l", path.clone()])?)?,
+        libraries: macho_libraries(capture("otool", ["-L", path.clone()])?)?,
+    }
+}
+
+priv fn macho_report(label: str, artifact: MachO) -> str {
+    "$label deployment minimum: macOS ${artifact.minimum}\n$label dylibs: ${std.text.join(artifact.libraries, ", ")}\n"
+}
+
+priv fn operand(value: str) -> str {
+    if value.starts_with("/") { value.clone() } else { std.path.join(".", value) }
+}
+
+priv fn audit(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Invalid } {
+    if args.len() < 2 || args.len() > 3 { fail Invalid { reason: "usage: release_audit BINARY IR_DIRECTORY [HELPER_BINARY]" } }
+    let native = host(capture("uname", ["-sm"])?)?
+    let binary = operand(args[0])
+    if native == .MacArm64 {
+        if args.len() != 3 { fail Invalid { reason: "Darwin audit requires HELPER_BINARY" } }
+        let executable = inspect_macho(binary)?
+        let helper = inspect_macho(operand(args[2]))?
+        return "Native platform: Darwin arm64\nCPU baseline: Apple Silicon\n${macho_report("Executable", executable)}${macho_report("Helper", helper)}"
+    }
+    if args.len() != 2 { fail Invalid { reason: "Linux audit does not accept HELPER_BINARY" } }
+    elf_header(capture("readelf", ["-h", "-W", binary.clone()])?, native)?
+    let imports = glibc(capture("readelf", ["--version-info", "-W", binary.clone()])?)?
+    let libraries = elf_libraries(capture("readelf", ["-d", "-W", binary])?)?
+    let cpu = audit_ir(args[1], native)?
+    let platform = if native == .LinuxX64 { "Linux x86_64" } else { "Linux aarch64" }
+    "Native platform: $platform\n${cpu}NEEDED libraries: ${std.text.join(libraries, ", ")}\nImported GLIBC tags: ${std.text.join(imports.tags, ", ")}\nNumeric GLIBC maximum: ${version_text(imports.numeric)}\nEffective glibc floor: ${version_text(imports.effective)}\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let report = audit(std.os.args()) catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln("artifact audit failed: $reason")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(report)) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot write runtime audit")
+                return 1
+            },
+        }
+        0
+    }
+}

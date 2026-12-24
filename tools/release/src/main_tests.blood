@@ -1,0 +1,156 @@
+namespace release_audit
+
+priv fn imports(tags: Vec<str>) -> str {
+    let text = "Version needs section '.gnu.version_r' contains 1 entry:\n  File: libc.so.6\n"
+    for tag in tags { text.push("  Name: $tag  Flags: none  Version: 2\n") }
+    text
+}
+
+priv fn elf(machine: str = "Advanced Micro Devices X86-64") -> str {
+    "ELF Header:\n Class: ELF64\n Data: 2's complement, little endian\n Type: DYN (Position-Independent Executable file)\n Machine: $machine\n"
+}
+
+priv fn ir(cpu: str = "x86-64", extra: str = "", triple: str = "x86_64-unknown-linux-gnu") -> str {
+    "target triple = \"$triple\"\ndefine void @main() #0 { ret void }\nattributes #0 = { \"target-cpu\"=\"$cpu\" $extra }\n"
+}
+
+priv fn mach_header(cpu: str = "ARM64") -> str {
+    "program:\nMach header\n magic cputype cpusubtype caps filetype ncmds sizeofcmds flags\n MH_MAGIC_64 $cpu ALL 0x00 EXECUTE 20 1234 NOUNDEFS DYLDLINK TWOLEVEL PIE\n"
+}
+
+priv fn mach_load(minimum: str = "15.0", platform: str = "1") -> str {
+    "program:\nLoad command 0\n cmd LC_SEGMENT_64\n cmdsize 72\nLoad command 1\n cmd LC_BUILD_VERSION\n cmdsize 32\n platform $platform\n minos $minimum\n sdk 15.4\n ntools 1\nLoad command 2\n cmd LC_MAIN\n cmdsize 24\n"
+}
+
+priv fn mach_lib(path: str) -> str {
+    "program:\n\t$path (compatibility version 1.0.0, current version 123.0.0)\n"
+}
+
+test "native host selection rejects unsupported platforms" {
+    assert host("Linux x86_64\n")? == .LinuxX64
+    assert host("Linux aarch64")? == .LinuxArm64
+    assert host("Darwin arm64")? == .MacArm64
+    for text in ["", "Darwin x86_64", "Linux armv7l", "Linux x86_64 extra"] {
+        assert (try host(text)).is_err()
+    }
+}
+
+test "GLIBC numeric maximum compares numeric components" {
+    let result = glibc(imports(["GLIBC_2.9", "GLIBC_2.34", "GLIBC_2.3.4", "GLIBC_2.34"]))?
+    assert result.numeric == Version { major: 2, minor: 34 }
+    assert result.effective == result.numeric
+    assert result.tags == ["GLIBC_2.3.4", "GLIBC_2.34", "GLIBC_2.9"]
+    assert newer(version("2.3.10")?, version("2.3.9")?)
+}
+
+test "DT_RELR raises effective floor to glibc 2.36 not 2.34" {
+    let result = glibc(imports(["GLIBC_2.34", "GLIBC_ABI_DT_RELR"]))?
+    assert result.numeric == Version { major: 2, minor: 34 }
+    assert result.effective == Version { major: 2, minor: 36 }
+    assert result.tags.contains("GLIBC_ABI_DT_RELR")
+    assert glibc(imports(["GLIBC_2.36"]))?.effective == Version { major: 2, minor: 36 }
+}
+
+test "GLIBC parser rejects unknown ABI tags and floors above 2.36" {
+    for tag in ["GLIBC_PRIVATE", "GLIBC_ABI_UNKNOWN", "GLIBC_2.37", "GLIBC_2.36.1", "GLIBC_3.0", "GLIBC_2.bad", "GLIBC_2.34_foo", "GLIBC_2", "GLIBC_2..3", "GLIBC_+2.3", "GLIBC_18446744073709551616.0", "OTHER_2.3"] {
+        assert (try glibc(imports(["GLIBC_2.34", tag.clone()]))).is_err()
+    }
+}
+
+test "GLIBC parser rejects missing and malformed evidence" {
+    for text in ["", "No version information found in this file.", "Name: GLIBC_2.34", "Version needs section x\nName:", "Version needs section x\nName: GLIBC_ABI_DT_RELR"] {
+        assert (try glibc(text)).is_err()
+    }
+}
+
+test "ELF architecture gate requires native executable evidence" {
+    elf_header(elf(), .LinuxX64)?
+    elf_header(elf("AArch64"), .LinuxArm64)?
+    assert (try elf_header(elf(), .LinuxArm64)).is_err()
+    assert (try elf_header(elf("AArch64"), .LinuxX64)).is_err()
+    for text in ["", elf().replace("ELF64", "ELF32"), elf().replace("Type: DYN", "Type: REL"), elf().replace("Machine:", "Wrong:"), elf().replace("little endian", "big endian"), "${elf()}Machine: AArch64"] {
+        assert (try elf_header(text, .LinuxX64)).is_err()
+    }
+}
+
+test "ELF dependency gate accepts only libc.so.6" {
+    assert elf_libraries("0x1 (NEEDED) Shared library: [libc.so.6]\n")? == ["libc.so.6"]
+    for name in ["libm.so.6", "libgcc_s.so.1", "/tmp/libc.so.6", "libc.so", ""] {
+        assert (try elf_libraries("0x1 (NEEDED) Shared library: [$name]")).is_err()
+    }
+    for text in ["", "No dynamic section", "0x1 (NEEDED) libc.so.6", "0x1 (NEEDED) Shared library: [libc.so.6"] {
+        assert (try elf_libraries(text)).is_err()
+    }
+}
+
+test "x86 IR baseline accepts generic attributes and rejects raised CPUs and features" {
+    assert ir_module(ir(), .LinuxX64)? == 1
+    assert ir_module(ir().replace("target triple = \"x86_64-unknown-linux-gnu\"\n", ""), .LinuxX64)? == 1
+    assert ir_module(ir("x86-64", "\"target-features\"=\"-avx,-avx2\""), .LinuxX64)? == 1
+    for cpu in ["", "generic", "native", "x86-64-v2", "x86-64-v3", "haswell"] {
+        assert (try ir_module(ir(cpu), .LinuxX64)).is_err()
+    }
+    for value in ["+avx", "+sse2", "-avx,+avx2", "avx", "+", "-", "+avx,", "-bad feature"] {
+        assert (try ir_module(ir("x86-64", "\"target-features\"=\"$value\""), .LinuxX64)).is_err()
+    }
+}
+
+test "ARM IR baseline permits only generic Armv8-A attributes" {
+    assert ir_module(ir("generic", "", "aarch64-unknown-linux-gnu"), .LinuxArm64)? == 1
+    assert ir_module(ir("generic", "\"target-features\"=\"+neon,+fp-armv8,+v8a,-dotprod\"", "aarch64-unknown-linux-gnu"), .LinuxArm64)? == 1
+    for value in ["+dotprod", "+v8.1a", "+v8.2a", "+lse", "+aes", "+sve", "+crypto"] {
+        assert (try ir_module(ir("generic", "\"target-features\"=\"$value\"", "aarch64-unknown-linux-gnu"), .LinuxArm64)).is_err()
+    }
+    assert (try ir_module(ir("neoverse-n1", "", "aarch64-unknown-linux-gnu"), .LinuxArm64)).is_err()
+}
+
+test "IR gate inspects all attribute groups and rejects missing malformed or foreign evidence" {
+    let data = "target triple = \"x86_64-unknown-linux-gnu\"\n@data = constant i64 1\n"
+    assert ir_module(data, .LinuxX64)? == 0
+    for text in ["", "define void @f() { ret void }", "${data}define void @f() { ret void }", ir().replace("=\"x86-64\"", "=x86-64"), ir().replace("=\"x86-64\"", "=\"x86-64"), ir("x86-64", "", "aarch64-unknown-linux-gnu"), ir("x86-64", "", "x86_64-apple-darwin"), "${ir()}attributes #2 = { \"target-cpu\"=\"x86-64-v3\" }", "${ir()}attributes #3 = { \"target-features\"=\"+avx\" }"] {
+        assert (try ir_module(text, .LinuxX64)).is_err()
+    }
+}
+
+test "IR directory gate requires modules and nonempty CPU evidence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ir")?
+        assert (try audit_ir("/ir", .LinuxX64)).is_err()
+        std.sys.write_text("/ir/data.ll", "target triple = \"x86_64-unknown-linux-gnu\"\n@data = constant i64 1\n")?
+        assert (try audit_ir("/ir", .LinuxX64)).is_err()
+        std.sys.write_text("/ir/code.ll", ir())?
+        let report = audit_ir("/ir", .LinuxX64)?
+        assert report.contains("2 (1 data-only)")
+        assert report.contains("target-cpu attributes: 1")
+        std.sys.write_text("/ir/other.ll", ir("x86-64-v3"))?
+        assert (try audit_ir("/ir", .LinuxX64)).is_err()
+    }
+}
+
+test "Mach-O header requires exactly one native ARM64 executable" {
+    macho_header(mach_header())?
+    for text in ["", mach_header("X86_64"), mach_header().replace("EXECUTE", "DYLIB"), "${mach_header()}${mach_header()}", mach_header().replace("MH_MAGIC_64", "MH_MAGIC")] {
+        assert (try macho_header(text)).is_err()
+    }
+}
+
+test "Mach-O deployment parser handles current and legacy minimum commands" {
+    assert deployment(mach_load())? == "15.0"
+    assert deployment(mach_load("15.0.0", "macos"))? == "15.0.0"
+    assert deployment("program:\nLoad command 0\n cmd LC_VERSION_MIN_MACOSX\n cmdsize 16\n version 15.0\n sdk 15.4\n")? == "15.0"
+    for text in ["", mach_load("14.0"), mach_load("15.1"), mach_load("15"), mach_load("15.0", "2"), mach_load().replace("minos", "missing"), "${mach_load()}${mach_load()}", mach_load().replace("minos 15.0", "minos 15.0\n minos 15.0")] {
+        assert (try deployment(text)).is_err()
+    }
+}
+
+test "Mach-O dependencies must be system-provided and complete" {
+    for path in ["/usr/lib/libSystem.B.dylib", "/usr/lib/swift/libswiftCore.dylib", "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"] {
+        assert macho_libraries(mach_lib(path))? == [path.clone()]
+    }
+    for path in ["@rpath/libswiftCore.dylib", "@loader_path/helper.dylib", "/opt/homebrew/lib/libx.dylib", "/usr/local/lib/libx.dylib", "/usr/lib/../local/lib/libx.dylib", "libSystem.B.dylib"] {
+        assert (try macho_libraries(mach_lib(path))).is_err()
+    }
+    for text in ["", "program:\n", "program:\n /usr/lib/libSystem.B.dylib", mach_lib("/usr/lib/libSystem.B.dylib").replace("current version", "unknown")] {
+        assert (try macho_libraries(text)).is_err()
+    }
+}

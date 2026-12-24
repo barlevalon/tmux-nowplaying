@@ -1,0 +1,4 @@
+Package {
+    name: "release_audit"
+    entry: "release_audit.main"
+}
